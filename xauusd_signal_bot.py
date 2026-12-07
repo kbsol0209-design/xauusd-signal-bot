@@ -49,6 +49,7 @@ def _load_dotenv(path):
 _load_dotenv(os.path.join(BOT_DIR, ".env"))
 
 from journal import JOURNAL, summarize_scans, summarize_trades, to_ts  # noqa: E402
+import autotrade  # noqa: E402
 
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 # Your private chat (detailed signals + commands). Keep this as your user id.
@@ -306,6 +307,8 @@ def choice_menu():
         "/agree — agree-band performance (shadow)\n"
         "/nearmiss — SL near-misses (how close to TP)\n"
         "/trades — last sent trades\n"
+        "/auto on|off — place/close XM/MT5 orders (needs MT5)\n"
+        "/autostatus — auto-trade caps + kill switch\n"
         "/backtest — last backtest result\n"
         "/help"
     )
@@ -379,6 +382,16 @@ def cancel_active_trade(state, reason, outcome="CANCELLED", notify_channel=False
             ),
             parse_mode="HTML",
         )
+    if sig.get("mt5_ticket"):
+        closed_at = autotrade.close_position(
+            mt5, symbol=sym, ticket=sig.get("mt5_ticket"), reason=outcome or reason
+        )
+        if closed_at.get("ok") and closed_at.get("price"):
+            mark = float(closed_at["price"])
+            gained = pnl_usd(sig["entry"], mark, sig["side"], lot_of(sig), sym)
+            pips = pips_between(sig["side"], sig["entry"], mark, sym)
+        elif not closed_at.get("ok") and not closed_at.get("skipped"):
+            send(f"Auto-close failed: {closed_at.get('error')}")
     snap = excursion_snapshot(sig, mark)
     JOURNAL.trade_event(sig.get("id"), outcome, mark, sl=sig.get("sl"), extras={**snap, "note": reason})
     JOURNAL.close_trade(
@@ -2503,7 +2516,8 @@ def poll_telegram_commands(state):
                 f"It scans each new M{SIGNAL_TF_MIN} candle. "
                 "BTC starts on /m1; gold and ETH on /m5. Send /status anytime.\n"
                 "While a signal is open it still watches — it will only reverse "
-                "if a stronger OPPOSITE grade shows up (close old + open new)."
+                "if a stronger OPPOSITE grade shows up (close old + open new).\n"
+                "Auto-trade (MT5 orders): /auto on|off — off by default. Needs XM MT5 on this PC."
             )
         elif cmd in ("/why", "/last"):
             last = state.get("last_skip") or f"No scan yet — waiting for the next closed M{SIGNAL_TF_MIN} candle."
@@ -2520,6 +2534,28 @@ def poll_telegram_commands(state):
             send(trades_report_text())
         elif cmd in ("/backtest", "/bt"):
             send(backtest_text())
+        elif cmd in ("/autostatus", "/auto?"):
+            send(
+                autotrade.status_text()
+                + f"\nMT5 connected: {'yes' if HAVE_MT5 else 'NO — run bot next to XM MT5'}"
+            )
+        elif cmd == "/auto":
+            parts = text.split()
+            if len(parts) < 2 or parts[1].lower() not in ("on", "off", "1", "0", "status"):
+                send(
+                    "Usage:\n/auto on  — enable MT5 order placement\n"
+                    "/auto off — signals only\n/autostatus\n\n"
+                    + autotrade.status_text()
+                )
+            elif parts[1].lower() in ("status",):
+                send(autotrade.status_text())
+            else:
+                on = parts[1].lower() in ("on", "1")
+                if on and not HAVE_MT5:
+                    send("Cannot enable auto-trade: MetaTrader is not connected.")
+                else:
+                    autotrade.set_enabled(on)
+                    send(("Auto-trade ON." if on else "Auto-trade OFF (signals only).") + "\n" + autotrade.status_text())
 
 
 # -------------------------------------------------------------------- state
@@ -2609,6 +2645,26 @@ def step(state):
                             f"closed {snap.get('pips_from_tp1')} pips short of TP1, "
                             f"MFE {snap.get('mfe_pips')} / MAE {snap.get('mae_pips')} pips"
                         )
+                    # Broker SL trail after TP1/TP2; force-close when the signal ends.
+                    if sig.get("mt5_ticket") and autotrade.is_enabled() and HAVE_MT5:
+                        if event in ("TP1", "TP2") and sig.get("sl_locked"):
+                            mod = autotrade.modify_sl_tp(
+                                mt5,
+                                symbol=sig.get("symbol") or SYMBOL,
+                                ticket=sig.get("mt5_ticket"),
+                                sl=sig["sl"],
+                                tp=sig.get("tp3", sig.get("tp2")),
+                            )
+                            if not mod.get("ok") and not mod.get("skipped"):
+                                send(f"Auto SL update failed: {mod.get('error')}")
+                        if event in ("SL", "TP3", "TP1_LOCK", "TP2_LOCK"):
+                            # Broker may already have closed; close if still open.
+                            autotrade.close_position(
+                                mt5,
+                                symbol=sig.get("symbol") or SYMBOL,
+                                ticket=sig.get("mt5_ticket"),
+                                reason=event,
+                            )
                     send_event_alert(sig, event, price)
                     JOURNAL.trade_event(
                         sig.get("id"), event, price, sl=sig["sl"],
@@ -2641,12 +2697,30 @@ def step(state):
             except Exception:
                 pass
             mark = (bid if sig["side"] == "BUY" else ask) or sig["entry"]
+            if sig.get("mt5_ticket") and autotrade.is_enabled() and HAVE_MT5:
+                closed_at = autotrade.close_position(
+                    mt5,
+                    symbol=sig.get("symbol") or SYMBOL,
+                    ticket=sig.get("mt5_ticket"),
+                    reason="EXPIRED",
+                )
+                if closed_at.get("ok") and closed_at.get("price"):
+                    mark = float(closed_at["price"])
             send_event_alert(sig, "EXPIRED", mark)
             JOURNAL.trade_event(sig.get("id"), "EXPIRED", mark)
             sig.update(status="closed", exit_reason="EXPIRED", exit=float(mark))
         if sig["status"] == "closed":
             outcome = "EXPIRED" if sig.get("exit_reason") == "EXPIRED" else outcome_of(sig)
             exit_px = float(sig["exit"])
+            if sig.get("mt5_ticket") and outcome not in ("EXPIRED",):
+                # Ensure broker position is flat if price logic closed the signal.
+                if autotrade.is_enabled() and HAVE_MT5:
+                    autotrade.close_position(
+                        mt5,
+                        symbol=sig.get("symbol") or SYMBOL,
+                        ticket=sig.get("mt5_ticket"),
+                        reason=outcome,
+                    )
             JOURNAL.close_trade(
                 sig.get("id"),
                 outcome,
@@ -2738,6 +2812,31 @@ def build_and_send_signal(state, a, reason, scan_id, preface=None):
         # Owner DM only — channel already got the "close old" notice on reverse.
         send(preface)
     send_signal_alert(sig)
+    if autotrade.is_enabled():
+        if not HAVE_MT5:
+            send("Auto-trade ON but MT5 is offline — signal sent, no order placed.")
+        else:
+            final_tp = sig.get("tp3", sig.get("tp2"))
+            placed = autotrade.open_market(
+                mt5,
+                symbol=SYMBOL,
+                side=side,
+                lot=lot,
+                sl=sig["sl"],
+                tp=final_tp,
+            )
+            if placed.get("ok"):
+                sig["mt5_ticket"] = placed["ticket"]
+                sig["entry"] = float(placed.get("price") or sig["entry"])
+                sig["lot"] = float(placed.get("lot") or lot)
+                send(
+                    f"AUTO ORDER filled\n"
+                    f"{side} {pretty_symbol(SYMBOL)} {sig['lot']:.2f} lot\n"
+                    f"Ticket {sig['mt5_ticket']} @ {fmt(sig['entry'])}\n"
+                    f"SL {fmt(sig['sl'])} · TP {fmt(final_tp)} (broker TP3)"
+                )
+            else:
+                send(f"AUTO ORDER failed — trade the signal manually.\n{placed.get('error')}")
     state["active"] = sig
     state["last_heartbeat"] = now.isoformat()
     return sig
@@ -2852,7 +2951,9 @@ def main():
     active = state.get("active")
     resumed = f"Resumed open {active['side']} from {fmt(active['entry'])}\n" if active else ""
     send(
-        f"Signal bot started — auto entries ON (signals only, no auto-trade)\n"
+        f"Signal bot started — signal alerts ON\n"
+        f"Auto-trade: {'ON' if autotrade.is_enabled() else 'OFF'} "
+        f"(/auto on|off) · {autotrade.status_text().splitlines()[1]}\n"
         f"Broker profile: {BROKER.upper()}\n"
         f"Watching: {SYMBOL}\n"
         f"Data: {source}\n"
