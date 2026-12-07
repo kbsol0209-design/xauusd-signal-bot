@@ -88,6 +88,8 @@ LOOKBACK = int(os.getenv("LOOKBACK", "400"))
 MIN_LOOKBACK = int(os.getenv("MIN_LOOKBACK", "200"))
 PRED_LEN_M5 = int(os.getenv("PRED_LEN_M5", os.getenv("PRED_LEN", "8")))
 PRED_LEN_M1 = int(os.getenv("PRED_LEN_M1", "20"))
+# Gold M5: shorter horizon — 8 bars overshoots; journal prefers ~6.
+PRED_LEN_GOLD_M5 = int(os.getenv("PRED_LEN_GOLD_M5", "6"))
 PRED_LEN = PRED_LEN_M5 if SIGNAL_TF_MIN == 5 else PRED_LEN_M1
 SAMPLE_COUNT = int(os.getenv("SAMPLE_COUNT", "5"))
 # Default chart when you /btc /eth /gold (override later with /m1 or /m5).
@@ -118,6 +120,21 @@ BTC_MIN_RR = float(os.getenv("BTC_MIN_RR", "1.0"))
 BTC_EXPIRE_MULT = float(os.getenv("BTC_EXPIRE_MULT", "2.0"))
 # Prefer earlier TP1 on BTC so more trades resolve before timeout.
 BTC_TP1_FRAC = float(os.getenv("BTC_TP1_FRAC", "0.35"))
+# Gold journal: edge in 60–90% agree; SAFE/GUARANTEED were the worst grades.
+GOLD_MIN_AGREE = float(os.getenv("GOLD_MIN_AGREE", "0.60"))
+GOLD_MAX_AGREE = float(os.getenv("GOLD_MAX_AGREE", "0.90"))
+GOLD_BAN_HIGH_AGREE = os.getenv("GOLD_BAN_HIGH_AGREE", "1").strip() not in (
+    "0", "false", "False", "no",
+)
+# Mark SAFE/GUARANTEED (weak in gold journal). 1 = still send but labeled; skip = don't send.
+GOLD_MARK_SAFE_GUARANTEED = os.getenv("GOLD_MARK_SAFE_GUARANTEED", "1").strip() not in (
+    "0", "false", "False", "no",
+)
+GOLD_SKIP_SAFE_GUARANTEED = os.getenv("GOLD_SKIP_SAFE_GUARANTEED", "0").strip() not in (
+    "0", "false", "False", "no",
+)
+# After TP1/TP2, park SL this many account-$ away from the TP (not told to channel).
+LOCK_USD_MARGIN = float(os.getenv("LOCK_USD_MARGIN", "3"))
 # Last-candle confirm gate. Stats showed candle-blocked SAFE setups were winners —
 # default OFF so we don't skip those. Set REQUIRE_CANDLE=1 to turn the gate back on.
 REQUIRE_CANDLE = os.getenv("REQUIRE_CANDLE", "0").strip() not in ("0", "false", "False", "no")
@@ -232,6 +249,14 @@ def choice_menu():
     )
 
 
+def pred_len_for(tf_min=None, symbol=None):
+    """Kronos horizon: gold M5 uses a shorter 6-bar window; others keep M5/M1 defaults."""
+    tf = int(tf_min if tf_min is not None else SIGNAL_TF_MIN)
+    if is_gold(symbol) and tf == 5:
+        return PRED_LEN_GOLD_M5
+    return PRED_LEN_M5 if tf == 5 else PRED_LEN_M1
+
+
 def apply_timeframe(tf_min, state=None):
     """Set M1 or M5 and matching Kronos horizon. Clears the scan cursor."""
     global SIGNAL_TF_MIN, PRED_LEN
@@ -239,7 +264,7 @@ def apply_timeframe(tf_min, state=None):
     if tf_min not in (1, 5):
         raise ValueError("timeframe must be 1 or 5")
     SIGNAL_TF_MIN = tf_min
-    PRED_LEN = PRED_LEN_M5 if tf_min == 5 else PRED_LEN_M1
+    PRED_LEN = pred_len_for(tf_min)
     if state is not None:
         state["tf_min"] = tf_min
         state["last_candle"] = None
@@ -694,7 +719,7 @@ def switch_symbol(state, alias):
         f"Switched {old} → {SYMBOL} ({tf_note})\n"
         f"Data: {source}\n"
         f"Chart: M{SIGNAL_TF_MIN} · Kronos next {PRED_LEN * SIGNAL_TF_MIN} min\n"
-        f"1 point = {POINT} (SL {SL_POINTS} pts ≈ ${SL_POINTS * POINT:.2f} on price)\n"
+        f"1 pip = {POINT} (SL {SL_POINTS} pips ≈ ${SL_POINTS * POINT:.2f} on price)\n"
         f"{status.upper()} — {detail}\n\n"
         f"Auto entries continue on {SYMBOL}. Change chart with /m1 or /m5. {hint}"
     )
@@ -977,9 +1002,51 @@ def analyze(last_close, pred, last_candle):
                 skip = "BTC filters not met"
             reason = (
                 f"M{SIGNAL_TF_MIN} scan | Kronos next {PRED_LEN * SIGNAL_TF_MIN} min: "
-                f"{end_pts:+.0f} pts, streak {streak}/{GUARANTEED_STREAK}, "
+                f"{end_pts:+.0f} pips, streak {streak}/{GUARANTEED_STREAK}, "
                 f"{with_it}/{len(closes)} with it ({agree:.0%}), adverse {adverse_pts:.0f}, "
-                f"SL {sl_pts} pts | SKIP: {skip}"
+                f"SL {sl_pts} pips | SKIP: {skip}"
+            )
+            return {
+                "side": side,
+                "end_pts": float(end_pts),
+                "with_it": with_it,
+                "agree": float(agree),
+                "move": float(move),
+                "adverse_pts": float(adverse_pts),
+                "sl_points": float(sl_pts),
+                "tp1_points": float(max(MIN_TP1_POINTS, sl_pts * 0.5)),
+                "tp2_points": float(max(MIN_TP2_POINTS, sl_pts)),
+                "tp3_points": float(max(MIN_TP2_POINTS, sl_pts) * 1.5),
+                "rr": 0.0,
+                "candle_ok": bool(confirmed),
+                "grade": None,
+                "grade_if_candle": None,
+                "skip_reason": skip,
+                "reason": reason,
+                "streak": streak,
+            }
+    elif is_gold():
+        # Gold: 6-bar horizon + 60–90% agree. SAFE/GUARANTEED marked (weak in journal).
+        tp_source = max(target_pts, move, early_move)
+        need_move = MIN_MOVE_POINTS
+        allow_risky = True
+        min_agree = GOLD_MIN_AGREE
+        min_rr = 0.8
+        mid_band = GOLD_MIN_AGREE <= agree <= GOLD_MAX_AGREE
+        if GOLD_BAN_HIGH_AGREE and not mid_band:
+            confirmed = candle_confirms(side, last_candle)
+            if agree > GOLD_MAX_AGREE:
+                skip = (
+                    f"gold agree {agree:.0%} > {GOLD_MAX_AGREE:.0%} "
+                    f"(edge is {GOLD_MIN_AGREE:.0%}-{GOLD_MAX_AGREE:.0%})"
+                )
+            else:
+                skip = f"gold agree {agree:.0%} < {GOLD_MIN_AGREE:.0%}"
+            reason = (
+                f"M{SIGNAL_TF_MIN} scan | Kronos next {PRED_LEN * SIGNAL_TF_MIN} min: "
+                f"{end_pts:+.0f} pips, streak {streak}/{GUARANTEED_STREAK}, "
+                f"{with_it}/{len(closes)} with it ({agree:.0%}), adverse {adverse_pts:.0f}, "
+                f"SL {sl_pts} pips | SKIP: {skip}"
             )
             return {
                 "side": side,
@@ -1064,9 +1131,9 @@ def analyze(last_close, pred, last_candle):
         candle_note = "NO"
     reason = (
         f"M{SIGNAL_TF_MIN} scan | Kronos next {PRED_LEN * SIGNAL_TF_MIN} min: "
-        f"{end_pts:+.0f} pts, streak {streak}/{GUARANTEED_STREAK}, "
+        f"{end_pts:+.0f} pips, streak {streak}/{GUARANTEED_STREAK}, "
         f"{with_it}/{len(closes)} with it ({agree:.0%}), adverse {adverse_pts:.0f}, "
-        f"SL {sl_pts} pts, RR {rr:.2f}, candle {candle_note}"
+        f"SL {sl_pts} pips, RR {rr:.2f}, candle {candle_note}"
     )
     if grade is None:
         if REQUIRE_CANDLE and not confirmed:
@@ -1076,6 +1143,14 @@ def analyze(last_close, pred, last_candle):
         else:
             skip_reason = "not strong enough"
         reason += f" | SKIP: {skip_reason}"
+    elif is_gold() and grade in ("SAFE", "GUARANTEED"):
+        if GOLD_SKIP_SAFE_GUARANTEED:
+            skip_reason = f"gold {grade} skipped (journal weak — prefer RISKY in 60-90%)"
+            grade = None
+            reason += f" | SKIP: {skip_reason}"
+        else:
+            skip_reason = None
+            reason += f" | {grade} ENTRY (MARKED — gold journal weak on SAFE/GUARANTEED)"
     else:
         skip_reason = None
         reason += f" | {grade} ENTRY"
@@ -1115,10 +1190,25 @@ def make_levels(side, entry, level_pts):
     }
 
 
+def lock_sl_price(t, anchor_price):
+    """
+    Park SL near TP with a small account-$ buffer (LOCK_USD_MARGIN).
+    Not disclosed in channel copy — messages just show the new stop price.
+    """
+    lot = lot_of(t)
+    sym = t.get("symbol") or SYMBOL
+    per = usd_per_price_per_lot(sym) * max(float(lot), LOT_MIN)
+    margin = (LOCK_USD_MARGIN / per) if per > 0 else LOCK_USD_MARGIN
+    anchor = float(anchor_price)
+    if t.get("side") == "BUY":
+        return anchor - margin
+    return anchor + margin
+
+
 def advance_trade(t, candles):
     """
     Walk candles from t["start"] and update the trade dict in place.
-    Events: TP1, LOCK (SL→TP1), TP2, LOCK2 (SL→TP2), TP3, SL.
+    Events: TP1, LOCK (SL near TP1), TP2, LOCK2 (SL near TP2), TP3, SL.
     Monitors until SL or TP3. Safe to call repeatedly on overlapping windows.
     """
     buy = t["side"] == "BUY"
@@ -1140,7 +1230,7 @@ def advance_trade(t, candles):
             t["tp1_hit"] = True
             events.append("TP1")
             if MOVE_SL_TO_TP1_AFTER_TP1 and not t.get("sl_locked"):
-                t["sl"] = float(t["tp1"])
+                t["sl"] = lock_sl_price(t, t["tp1"])
                 t["sl_locked"] = True
                 t["lock_time"] = ct.isoformat()
                 lock_time = ct
@@ -1151,7 +1241,7 @@ def advance_trade(t, candles):
             t["tp2_hit"] = True
             events.append("TP2")
             if MOVE_SL_TO_TP1_AFTER_TP1:
-                t["sl"] = float(t["tp2"])
+                t["sl"] = lock_sl_price(t, t["tp2"])
                 t["sl_locked"] = True
                 t["lock_time"] = ct.isoformat()
                 lock_time = ct
@@ -1376,6 +1466,12 @@ def send_signal_alert(sig):
 
 
 def send_event_alert(sig, event, price):
+    # TP: short hype alone, then a second message with the details.
+    if event in ("TP1", "TP2", "TP3"):
+        hype = _tp_hype_short(event)
+        send_to(CHAT_ID, hype)
+        if CHANNEL_ID:
+            send_to(CHANNEL_ID, hype)
     send_to(CHAT_ID, owner_event_message(sig, event, price))
     if CHANNEL_ID:
         send_to(CHANNEL_ID, channel_event_message(sig, event, price))
@@ -1442,21 +1538,25 @@ def owner_signal_message(sig):
     tp2_pts = float(sig.get("tp2_points") or pts_from_entry(sig, sig["tp2"]))
     tp3_pts = float(sig.get("tp3_points") or pts_from_entry(sig, tp3))
     sl_pts = float(sig.get("sl_points") or pts_from_entry(sig, sig["sl"]))
+    marked = ""
+    if is_gold(sym) and GOLD_MARK_SAFE_GUARANTEED and grade in ("SAFE", "GUARANTEED"):
+        marked = "\n⚠️ Marked grade — size down if unsure.\n"
     return (
         f"{meta['mark']} {meta['title']}\n"
         f"{side_mark} {side} {sym} · M{SIGNAL_TF_MIN}\n"
-        f"{meta['note']}\n\n"
+        f"{meta['note']}"
+        f"{marked}\n"
         f"Why\n{sig.get('reason') or '—'}\n\n"
         f"Size\n"
         f"Suggested lot  {lot:.2f}  ({grade} · SAFE base {LOT_SIZE:.2f})\n\n"
         f"Levels\n"
         f"Entry  {fmt(sig['entry'])}\n"
-        f"SL     {fmt(sig['sl'])}   {sl_pts:.0f} pts   risk {money(sl_usd)}\n"
-        f"TP1    {fmt(sig['tp1'])}   +{tp1_pts:.0f} pts   {money(tp1_usd)}\n"
-        f"TP2    {fmt(sig['tp2'])}   +{tp2_pts:.0f} pts   {money(tp2_usd)}\n"
-        f"TP3    {fmt(tp3)}   +{tp3_pts:.0f} pts   {money(tp3_usd)}\n\n"
+        f"SL     {fmt(sig['sl'])}   {sl_pts:.0f} pips   risk {money(sl_usd)}\n"
+        f"🟢 TP1  {fmt(sig['tp1'])}   +{tp1_pts:.0f} pips   {money(tp1_usd)}\n"
+        f"🟢 TP2  {fmt(sig['tp2'])}   +{tp2_pts:.0f} pips   {money(tp2_usd)}\n"
+        f"🟢 TP3  {fmt(tp3)}   +{tp3_pts:.0f} pips   {money(tp3_usd)}\n\n"
         f"Plan\n"
-        f"TP1 → move SL to TP1 · TP2 → move SL to TP2 · hold to TP3 or SL."
+        f"TP1 → trail stop · TP2 → trail stop · hold to TP3 or SL."
     )
 
 
@@ -1464,8 +1564,7 @@ def channel_signal_message(sig):
     """Public channel card — VIP ET style (not a clone of other rooms)."""
     side = sig["side"]
     sym = sig.get("symbol") or SYMBOL
-    arrow = "▲ BUY" if side == "BUY" else "▼ SELL"
-    side_dot = "●" if side == "BUY" else "○"
+    arrow = "🟢 ▲ BUY" if side == "BUY" else "🔴 ▼ SELL"
     tp1_pts = float(sig.get("tp1_points") or pts_from_entry(sig, sig["tp1"]))
     tp2_pts = float(sig.get("tp2_points") or pts_from_entry(sig, sig["tp2"]))
     tp3_pts = float(sig.get("tp3_points") or pts_from_entry(sig, sig.get("tp3", sig["tp2"])))
@@ -1474,14 +1573,14 @@ def channel_signal_message(sig):
     return (
         f"✦ {BRAND_NAME}\n"
         f"━━━━━━━━━━━━━━\n"
-        f"{side_dot} {arrow}  ·  {sym}  ·  M{SIGNAL_TF_MIN}\n\n"
+        f"{arrow}  ·  {sym}  ·  M{SIGNAL_TF_MIN}\n\n"
         f"▸ Entry   {fmt(sig['entry'])}\n"
         f"▸ Stop    {fmt(sig['sl'])}\n"
-        f"▸ TP1     {fmt(sig['tp1'])}\n"
-        f"▸ TP2     {fmt(sig['tp2'])}\n"
-        f"▸ TP3     {fmt(tp3)}\n\n"
-        f"Δ Points\n"
-        f"  TP1  +{tp1_pts:.0f}   TP2  +{tp2_pts:.0f}   TP3  +{tp3_pts:.0f}\n"
+        f"🟢 TP1    {fmt(sig['tp1'])}\n"
+        f"🟢 TP2    {fmt(sig['tp2'])}\n"
+        f"🟢 TP3    {fmt(tp3)}\n\n"
+        f"Δ Pips\n"
+        f"  🟢 TP1  +{tp1_pts:.0f}   🟢 TP2  +{tp2_pts:.0f}   🟢 TP3  +{tp3_pts:.0f}\n"
         f"  SL   −{sl_pts:.0f}\n\n"
         f"Live until Stop or TP3.\n"
         f"━━━━━━━━━━━━━━\n"
@@ -1489,37 +1588,20 @@ def channel_signal_message(sig):
     )
 
 
-_TP_LINES = {
-    "TP1": [
-        "Booooom — TP1 hit, first bag secured",
-        "Yesss TP1 banked — keep it running",
-        "There it is — TP1 smashed",
-        "Clean TP1 — profits locked in",
-        "Boom take profit 1 — we're cooking",
-        "TP1 done — partials in, still hunting",
-    ],
-    "TP2": [
-        "Booooom TP2 — that's the money shot",
-        "TP2 smashed — runners still alive",
-        "Oh we eating — TP2 hit hard",
-        "Second target done — beautiful",
-        "Boom boom TP2 in the books",
-        "TP2 secured — pushing for the final",
-    ],
-    "TP3": [
-        "BOOOOOOM full TP3 — trade closed winner",
-        "That's the one — TP3 smashed, we're out",
-        "Full send complete — TP3 hit, booked",
-        "Absolute cinema — TP3 taken, closed",
-        "Final target hit — VIP ET takes the W",
-        "Boooom take profit 3 — session cooked",
-    ],
-}
+_TP_HYPE_SHORT = [
+    "booooooomm",
+    "smashhh",
+    "BOOOOM",
+    "smasheddd",
+    "yesssss",
+    "there it issss",
+    "lets goooo",
+    "cleaned it",
+]
 
 
-def _tp_hype(level):
-    lines = _TP_LINES.get(level) or [f"{level} hit"]
-    return random.choice(lines)
+def _tp_hype_short(level):
+    return random.choice(_TP_HYPE_SHORT)
 
 
 def owner_event_message(sig, event, price):
@@ -1527,46 +1609,46 @@ def owner_event_message(sig, event, price):
     lot = lot_of(sig)
     gained = pnl_usd(sig["entry"], price, side, lot, sym)
     pts = points_between(side, sig["entry"], price)
-    pts_txt = f"{pts:+.0f} pts"
+    pips_txt = f"{pts:+.0f} pips"
     head = f"{side} {sym} · {sig.get('grade') or '—'}"
     if event == "TP1":
         return (
-            f"Update · TP1\n"
+            f"Update · 🟢 TP1\n"
             f"{head}\n"
             f"Price  {fmt(price)}\n"
-            f"Result {pts_txt}  ·  {money(gained)} @ {lot:.2f} lot\n"
-            f"Next   move SL → TP1, watch TP2 / TP3"
+            f"Result {pips_txt}  ·  {money(gained)} @ {lot:.2f} lot\n"
+            f"Next   trail stop, watch 🟢 TP2 / 🟢 TP3"
         )
     if event == "LOCK":
         return (
-            f"Update · SL → TP1\n"
+            f"Update · Stop trailed\n"
             f"{head}\n"
             f"New SL {fmt(price)}\n"
-            f"Locked {pts_txt}  ·  {money(gained)} @ {lot:.2f} lot\n"
+            f"Locked {pips_txt}  ·  {money(gained)} @ {lot:.2f} lot\n"
             f"Action move stop to {fmt(price)} in MT5"
         )
     if event == "TP2":
         return (
-            f"Update · TP2\n"
+            f"Update · 🟢 TP2\n"
             f"{head}\n"
             f"Price  {fmt(price)}\n"
-            f"Result {pts_txt}  ·  {money(gained)} @ {lot:.2f} lot\n"
-            f"Next   move SL → TP2, watch TP3"
+            f"Result {pips_txt}  ·  {money(gained)} @ {lot:.2f} lot\n"
+            f"Next   trail stop, watch 🟢 TP3"
         )
     if event == "LOCK2":
         return (
-            f"Update · SL → TP2\n"
+            f"Update · Stop trailed\n"
             f"{head}\n"
             f"New SL {fmt(price)}\n"
-            f"Locked {pts_txt}  ·  {money(gained)} @ {lot:.2f} lot\n"
+            f"Locked {pips_txt}  ·  {money(gained)} @ {lot:.2f} lot\n"
             f"Action move stop to {fmt(price)} in MT5"
         )
     if event == "TP3":
         return (
-            f"Update · TP3 CLOSED\n"
+            f"Update · 🟢 TP3 CLOSED\n"
             f"{head}\n"
             f"Price  {fmt(price)}\n"
-            f"Result {pts_txt}  ·  {money(gained)} @ {lot:.2f} lot\n"
+            f"Result {pips_txt}  ·  {money(gained)} @ {lot:.2f} lot\n"
             f"Status winner — signal done"
         )
     if event == "SL":
@@ -1575,7 +1657,7 @@ def owner_event_message(sig, event, price):
             f"Update · SL HIT ({label})\n"
             f"{head}\n"
             f"Price  {fmt(price)}\n"
-            f"Result {pts_txt}  ·  {money(gained)} @ {lot:.2f} lot\n"
+            f"Result {pips_txt}  ·  {money(gained)} @ {lot:.2f} lot\n"
             f"Status closed"
         )
     if event == "EXPIRED":
@@ -1583,57 +1665,54 @@ def owner_event_message(sig, event, price):
             f"Update · TIMED OUT\n"
             f"{head}\n"
             f"Price  {fmt(price)}\n"
-            f"Mark   {pts_txt}  ·  {money(gained)} @ {lot:.2f} lot\n"
+            f"Mark   {pips_txt}  ·  {money(gained)} @ {lot:.2f} lot\n"
             f"Status expired — TP3 / SL never hit"
         )
     return (
         f"Update · {event}\n"
         f"{head}\n"
         f"Price  {fmt(price)}\n"
-        f"Result {pts_txt}  ·  {money(gained)} @ {lot:.2f} lot"
+        f"Result {pips_txt}  ·  {money(gained)} @ {lot:.2f} lot"
     )
 
 
 def channel_event_message(sig, event, price):
     side, sym = sig["side"], sig.get("symbol") or SYMBOL
     pts = points_between(side, sig["entry"], price)
-    pts_txt = f"{pts:+.0f} pts"
+    pips_txt = f"{pts:+.0f} pips"
     head = f"✦ {BRAND_NAME} · {sym} {side}"
     if event == "TP1":
         return (
             f"{head}\n"
-            f"{_tp_hype('TP1')}\n"
-            f"TP1 @ {fmt(price)} · {pts_txt}\n"
-            f"Stop → TP1 · still running\n"
+            f"🟢 TP1 @ {fmt(price)} · {pips_txt}\n"
+            f"Stop trailed · still running\n"
             f"━━━━━━━━━━━━━━"
         )
     if event == "LOCK":
         return (
             f"{head}\n"
-            f"Stop moved to TP1 @ {fmt(price)}\n"
-            f"Locked {pts_txt} · watching TP2 / TP3\n"
+            f"Stop @ {fmt(price)}\n"
+            f"Locked {pips_txt} · watching 🟢 TP2 / 🟢 TP3\n"
             f"━━━━━━━━━━━━━━"
         )
     if event == "TP2":
         return (
             f"{head}\n"
-            f"{_tp_hype('TP2')}\n"
-            f"TP2 @ {fmt(price)} · {pts_txt}\n"
-            f"Stop → TP2 · final target left\n"
+            f"🟢 TP2 @ {fmt(price)} · {pips_txt}\n"
+            f"Stop trailed · final target left\n"
             f"━━━━━━━━━━━━━━"
         )
     if event == "LOCK2":
         return (
             f"{head}\n"
-            f"Stop moved to TP2 @ {fmt(price)}\n"
-            f"Locked {pts_txt} · watching TP3\n"
+            f"Stop @ {fmt(price)}\n"
+            f"Locked {pips_txt} · watching 🟢 TP3\n"
             f"━━━━━━━━━━━━━━"
         )
     if event == "TP3":
         return (
             f"{head}\n"
-            f"{_tp_hype('TP3')}\n"
-            f"TP3 @ {fmt(price)} · {pts_txt}\n"
+            f"🟢 TP3 @ {fmt(price)} · {pips_txt}\n"
             f"Trade closed\n"
             f"━━━━━━━━━━━━━━"
         )
@@ -1642,7 +1721,7 @@ def channel_event_message(sig, event, price):
         return (
             f"{head}\n"
             f"Stop hit ({label}) @ {fmt(price)}\n"
-            f"Result {pts_txt}\n"
+            f"Result {pips_txt}\n"
             f"Trade closed\n"
             f"━━━━━━━━━━━━━━"
         )
@@ -1650,11 +1729,11 @@ def channel_event_message(sig, event, price):
         return (
             f"{head}\n"
             f"Timed out — no TP3 / SL in time\n"
-            f"Mark @ {fmt(price)} · {pts_txt}\n"
+            f"Mark @ {fmt(price)} · {pips_txt}\n"
             f"Signal closed\n"
             f"━━━━━━━━━━━━━━"
         )
-    return f"{head}\n{event} @ {fmt(price)} · {pts_txt}\n━━━━━━━━━━━━━━"
+    return f"{head}\n{event} @ {fmt(price)} · {pips_txt}\n━━━━━━━━━━━━━━"
 
 
 # Back-compat aliases used elsewhere if any

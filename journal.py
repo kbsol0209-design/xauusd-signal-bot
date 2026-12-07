@@ -372,7 +372,7 @@ def _outcome_line(label, part):
     wins = int((pts > 0).sum())
     out = part["outcome"]
     return (
-        f"{label}: {n} | win {100.0 * wins / n:.0f}% | avg {pts.mean():+.0f} pts | "
+        f"{label}: {n} | win {100.0 * wins / n:.0f}% | avg {pts.mean():+.0f} pips | "
         f"TP3 {int((out == 'TP3').sum())} · TP2-lock {int((out == 'TP2_LOCK').sum())} · "
         f"TP1-lock {int((out == 'TP1_LOCK').sum())} · "
         f"SL {int((out == 'SL').sum())} · exp {int((out == 'EXPIRED').sum())}"
@@ -416,7 +416,7 @@ def summarize_scans(df, title):
         part = done[done["agree_b"] == label]
         if len(part):
             wr = 100.0 * (part["result_pts"] > 0).mean()
-            lines.append(f"  {label}: {len(part)} | win {wr:.0f}% | avg {part['result_pts'].mean():+.0f} pts")
+            lines.append(f"  {label}: {len(part)} | win {wr:.0f}% | avg {part['result_pts'].mean():+.0f} pips")
     return "\n".join(lines)
 
 
