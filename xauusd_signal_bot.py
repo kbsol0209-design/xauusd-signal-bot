@@ -88,8 +88,8 @@ LOOKBACK = int(os.getenv("LOOKBACK", "400"))
 MIN_LOOKBACK = int(os.getenv("MIN_LOOKBACK", "200"))
 PRED_LEN_M5 = int(os.getenv("PRED_LEN_M5", os.getenv("PRED_LEN", "8")))
 PRED_LEN_M1 = int(os.getenv("PRED_LEN_M1", "20"))
-# Gold M5: shorter horizon — 8 bars overshoots; journal prefers ~6.
-PRED_LEN_GOLD_M5 = int(os.getenv("PRED_LEN_GOLD_M5", "6"))
+# Gold M5: shorter horizon — 8 bars overshoots; keep it tight at 5.
+PRED_LEN_GOLD_M5 = int(os.getenv("PRED_LEN_GOLD_M5", "5"))
 PRED_LEN = PRED_LEN_M5 if SIGNAL_TF_MIN == 5 else PRED_LEN_M1
 SAMPLE_COUNT = int(os.getenv("SAMPLE_COUNT", "5"))
 # Default chart when you /btc /eth /gold (override later with /m1 or /m5).
@@ -124,7 +124,7 @@ BTC_TP1_FRAC = float(os.getenv("BTC_TP1_FRAC", "0.35"))
 GOLD_CORE_MIN = float(os.getenv("GOLD_CORE_MIN", os.getenv("GOLD_MIN_AGREE", "0.75")))
 GOLD_CORE_MAX = float(os.getenv("GOLD_CORE_MAX", os.getenv("GOLD_MAX_AGREE", "0.90")))
 GOLD_SOFT_MIN = float(os.getenv("GOLD_SOFT_MIN", "0.60"))  # 60–75%: selective
-GOLD_SOFT_MIN_STREAK = int(os.getenv("GOLD_SOFT_MIN_STREAK", "3"))
+GOLD_SOFT_MIN_STREAK = int(os.getenv("GOLD_SOFT_MIN_STREAK", "2"))  # 60–75%: streak 2+ is enough
 # Outer (<60% or >90%): allow as high-risk / smaller size.
 GOLD_ALLOW_OUTER = os.getenv("GOLD_ALLOW_OUTER", "1").strip() not in ("0", "false", "False", "no")
 GOLD_OUTER_LOT_MULT = float(os.getenv("GOLD_OUTER_LOT_MULT", "0.5"))
