@@ -1453,22 +1453,34 @@ def maybe_tune_from_journal():
 
 
 # ----------------------------------------------------------------- telegram
-def send_to(chat_id, text):
+def send_to(chat_id, text, parse_mode=None):
     if not TOKEN or not chat_id:
         log.warning("Telegram is not configured. Would send:\n%s", text)
         return
+    payload = {
+        "chat_id": chat_id,
+        "text": text,
+        "disable_web_page_preview": True,
+    }
+    if parse_mode:
+        payload["parse_mode"] = parse_mode
     try:
         response = requests.post(
             f"https://api.telegram.org/bot{TOKEN}/sendMessage",
-            json={
-                "chat_id": chat_id,
-                "text": text,
-                "disable_web_page_preview": True,
-            },
+            json=payload,
             timeout=15,
         )
         if not response.ok:
-            log.error("Telegram error %s → %s: %s", response.status_code, chat_id, response.text)
+            # Retry plain text if HTML/Markdown fails (bad characters).
+            if parse_mode and response.status_code == 400:
+                payload.pop("parse_mode", None)
+                response = requests.post(
+                    f"https://api.telegram.org/bot{TOKEN}/sendMessage",
+                    json=payload,
+                    timeout=15,
+                )
+            if not response.ok:
+                log.error("Telegram error %s → %s: %s", response.status_code, chat_id, response.text)
     except requests.RequestException as exc:
         log.error("Telegram send failed: %s", exc)
 
@@ -1482,19 +1494,25 @@ def send_signal_alert(sig):
     """Detailed card → you; VIP ET card → channel (if set)."""
     send_to(CHAT_ID, owner_signal_message(sig))
     if CHANNEL_ID:
-        send_to(CHANNEL_ID, channel_signal_message(sig))
+        send_to(CHANNEL_ID, channel_signal_message(sig), parse_mode="HTML")
 
 
 def send_event_alert(sig, event, price):
-    # TP: short hype alone, then a second message with the details.
+    # TP: short hype alone, then details. SL: dramatic loss line, then details.
     if event in ("TP1", "TP2", "TP3"):
         hype = _tp_hype_short(event)
         send_to(CHAT_ID, hype)
         if CHANNEL_ID:
             send_to(CHANNEL_ID, hype)
+    elif event == "SL" and not (sig.get("sl_locked") or sig.get("tp1_hit")):
+        # First/full SL closes the signal — dramatic L for the channel.
+        sad = _sl_sad_short()
+        send_to(CHAT_ID, sad)
+        if CHANNEL_ID:
+            send_to(CHANNEL_ID, sad)
     send_to(CHAT_ID, owner_event_message(sig, event, price))
     if CHANNEL_ID:
-        send_to(CHANNEL_ID, channel_event_message(sig, event, price))
+        send_to(CHANNEL_ID, channel_event_message(sig, event, price), parse_mode="HTML")
 
 
 def fmt(price):
@@ -1546,8 +1564,26 @@ def pips_from_entry(sig, level_price):
     return abs(float(level_price) - float(sig["entry"])) / pip_size(sym)
 
 
+def pretty_symbol(symbol=None):
+    """Channel label: GOLD (XAUUSD), BTC (BTCUSD), ETH (ETHUSD)."""
+    sym = (symbol or SYMBOL).upper()
+    if "XAU" in sym or "GOLD" in sym:
+        return f"GOLD ({sym})"
+    if "BTC" in sym:
+        return f"BTC ({sym})"
+    if "ETH" in sym:
+        return f"ETH ({sym})"
+    return sym
+
+
+def timeframe_label():
+    if SIGNAL_TF_MIN == 1:
+        return "1 Minute (M1)"
+    return f"{SIGNAL_TF_MIN} Minute (M{SIGNAL_TF_MIN})"
+
+
 def owner_signal_message(sig):
-    """Private DM: organized card with suggested lot."""
+    """Private DM: clear card with lot + $ (not posted to channel)."""
     grade = sig.get("grade") or "SAFE"
     meta = GRADE_META.get(grade, GRADE_META["SAFE"])
     side = sig["side"]
@@ -1568,60 +1604,79 @@ def owner_signal_message(sig):
         marked = "\n⚠️ Marked grade — size down if unsure.\n"
     return (
         f"{meta['mark']} {meta['title']}\n"
-        f"{side_mark} {side} {sym} · M{SIGNAL_TF_MIN}\n"
+        f"{side_mark} {side} {pretty_symbol(sym)}\n"
+        f"⏱ {timeframe_label()}\n"
         f"{meta['note']}"
         f"{marked}\n"
-        f"Why\n{sig.get('reason') or '—'}\n\n"
-        f"Size\n"
-        f"Suggested lot  {lot:.2f}  ({grade} · SAFE base {LOT_SIZE:.2f})\n\n"
-        f"Levels\n"
-        f"Entry  {fmt(sig['entry'])}\n"
-        f"SL     {fmt(sig['sl'])}   {sl_pips:.0f} pips   risk {money(sl_usd)}\n"
-        f"🟢 TP1  {fmt(sig['tp1'])}   +{tp1_pips:.0f} pips   {money(tp1_usd)}\n"
-        f"🟢 TP2  {fmt(sig['tp2'])}   +{tp2_pips:.0f} pips   {money(tp2_usd)}\n"
-        f"🟢 TP3  {fmt(tp3)}   +{tp3_pips:.0f} pips   {money(tp3_usd)}\n\n"
-        f"Plan\n"
-        f"TP1 → trail stop · TP2 → trail stop · hold to TP3 or SL."
+        f"📊 Why\n{sig.get('reason') or '—'}\n\n"
+        f"📦 Size\n"
+        f"Lot {lot:.2f}  ({grade} · SAFE base {LOT_SIZE:.2f})\n\n"
+        f"📍 ENTRY: {fmt(sig['entry'])}\n"
+        f"🛑 STOP LOSS: {fmt(sig['sl'])}\n"
+        f"   −{sl_pips:.0f} pips\n"
+        f"   risk {money(sl_usd)}\n\n"
+        f"🎯 TAKE PROFIT:\n"
+        f"- TP1: {fmt(sig['tp1'])}\n"
+        f"  +{tp1_pips:.0f} pips · {money(tp1_usd)}\n"
+        f"- TP2: {fmt(sig['tp2'])}\n"
+        f"  +{tp2_pips:.0f} pips · {money(tp2_usd)}\n"
+        f"- TP3: {fmt(tp3)}\n"
+        f"  +{tp3_pips:.0f} pips · {money(tp3_usd)}\n\n"
+        f"Plan: TP1/TP2 trail stop · hold to TP3 or first SL ends it."
     )
 
 
 def channel_signal_message(sig):
-    """Public channel card — VIP ET style (not a clone of other rooms)."""
+    """Public channel card — easy-read VIP ET format (HTML bold)."""
     side = sig["side"]
     sym = sig.get("symbol") or SYMBOL
-    arrow = "🟢 ▲ BUY" if side == "BUY" else "🔴 ▼ SELL"
+    side_emoji = "🟢" if side == "BUY" else "🔴"
+    dir_emoji = "📈" if side == "BUY" else "📉"
     tp1_pips = pips_from_entry(sig, sig["tp1"])
     tp2_pips = pips_from_entry(sig, sig["tp2"])
     tp3_pips = pips_from_entry(sig, sig.get("tp3", sig["tp2"]))
-    sl_pips = pips_from_entry(sig, sig["sl"])
     tp3 = sig.get("tp3", sig["tp2"])
+    label = pretty_symbol(sym)
     return (
-        f"✦ {BRAND_NAME}\n"
-        f"━━━━━━━━━━━━━━\n"
-        f"{arrow}  ·  {sym}  ·  M{SIGNAL_TF_MIN}\n\n"
-        f"▸ Entry   {fmt(sig['entry'])}\n"
-        f"▸ Stop    {fmt(sig['sl'])}\n"
-        f"🟢 TP1    {fmt(sig['tp1'])}\n"
-        f"🟢 TP2    {fmt(sig['tp2'])}\n"
-        f"🟢 TP3    {fmt(tp3)}\n\n"
-        f"Δ Pips\n"
-        f"  🟢 TP1  +{tp1_pips:.0f}   🟢 TP2  +{tp2_pips:.0f}   🟢 TP3  +{tp3_pips:.0f}\n"
-        f"  SL   −{sl_pips:.0f}\n\n"
-        f"Live until Stop or TP3.\n"
-        f"━━━━━━━━━━━━━━\n"
-        f"{BRAND_NAME}"
+        f"🔰 <b>{BRAND_NAME}</b>\n\n"
+        f"{side_emoji} <b>{side} {label}</b>\n"
+        f"⏱ Timeframe: {timeframe_label()}\n\n"
+        f"📍 <b>ENTRY:</b> {fmt(sig['entry'])}\n"
+        f"🛑 <b>STOP LOSS:</b> {fmt(sig['sl'])}\n\n"
+        f"🎯 <b>TAKE PROFIT:</b>\n"
+        f"- TP1: {fmt(sig['tp1'])}\n"
+        f"  (+{tp1_pips:.0f} pips)\n"
+        f"- TP2: {fmt(sig['tp2'])}\n"
+        f"  (+{tp2_pips:.0f} pips)\n"
+        f"- TP3: {fmt(tp3)}\n"
+        f"  (+{tp3_pips:.0f} pips)\n\n"
+        f"{dir_emoji} <b>Trade Direction:</b> {side}\n\n"
+        f"⚠️ Keep the trade open until Stop Loss or TP3 is reached.\n\n"
+        f"━━━━━━━━━━━━━━━━\n"
+        f"<b>{BRAND_NAME}</b>"
     )
 
 
 _TP_HYPE_SHORT = [
-    "booooooomm",
-    "smashhh",
-    "BOOOOM",
-    "smasheddd",
-    "yesssss",
-    "there it issss",
-    "lets goooo",
-    "cleaned it",
+    "🔥 booooooomm",
+    "🔥 smashhh",
+    "🔥 BOOOOM",
+    "✅ smasheddd",
+    "🔥 yesssss",
+    "✅ there it issss",
+    "🔥 lets goooo",
+    "✅ cleaned it",
+]
+
+_SL_SAD_SHORT = [
+    "🚨 we lost this one…",
+    "🛑 stopped out — painful L",
+    "🚨 SL took us — sad day",
+    "🛑 cut — we give this one back",
+    "🚨 dead trade — first stop hit",
+    "🛑 ouch… signal closed on SL",
+    "🚨 not our trade — SL ended it",
+    "🛑 packed it in — we lost",
 ]
 
 
@@ -1629,136 +1684,169 @@ def _tp_hype_short(level):
     return random.choice(_TP_HYPE_SHORT)
 
 
+def _sl_sad_short():
+    return random.choice(_SL_SAD_SHORT)
+
+
 def owner_event_message(sig, event, price):
     side, sym = sig["side"], sig.get("symbol") or SYMBOL
     lot = lot_of(sig)
     gained = pnl_usd(sig["entry"], price, side, lot, sym)
     pips = pips_between(side, sig["entry"], price, sym)
-    pips_txt = f"{pips:+.0f} pips"
-    head = f"{side} {sym} · {sig.get('grade') or '—'}"
+    head = f"{side} {pretty_symbol(sym)} · {sig.get('grade') or '—'}"
     if event == "TP1":
         return (
-            f"Update · 🟢 TP1\n"
+            f"✅ TP1 HIT\n"
             f"{head}\n"
-            f"Price  {fmt(price)}\n"
-            f"Result {pips_txt}  ·  {money(gained)} @ {lot:.2f} lot\n"
-            f"Next   trail stop, watch 🟢 TP2 / 🟢 TP3"
+            f"Price: {fmt(price)}\n"
+            f"+{pips:.0f} pips\n"
+            f"{money(gained)} @ {lot:.2f} lot\n"
+            f"Next: trail stop · watch TP2 / TP3"
         )
     if event == "LOCK":
         return (
-            f"Update · Stop trailed\n"
+            f"🛑 Stop trailed\n"
             f"{head}\n"
-            f"New SL {fmt(price)}\n"
-            f"Locked {pips_txt}  ·  {money(gained)} @ {lot:.2f} lot\n"
-            f"Action move stop to {fmt(price)} in MT5"
+            f"New SL: {fmt(price)}\n"
+            f"{pips:+.0f} pips locked\n"
+            f"{money(gained)} @ {lot:.2f} lot\n"
+            f"Action: move stop to {fmt(price)} in MT5"
         )
     if event == "TP2":
         return (
-            f"Update · 🟢 TP2\n"
+            f"✅ TP2 HIT\n"
             f"{head}\n"
-            f"Price  {fmt(price)}\n"
-            f"Result {pips_txt}  ·  {money(gained)} @ {lot:.2f} lot\n"
-            f"Next   trail stop, watch 🟢 TP3"
+            f"Price: {fmt(price)}\n"
+            f"+{pips:.0f} pips\n"
+            f"{money(gained)} @ {lot:.2f} lot\n"
+            f"Next: trail stop · watch TP3"
         )
     if event == "LOCK2":
         return (
-            f"Update · Stop trailed\n"
+            f"🛑 Stop trailed\n"
             f"{head}\n"
-            f"New SL {fmt(price)}\n"
-            f"Locked {pips_txt}  ·  {money(gained)} @ {lot:.2f} lot\n"
-            f"Action move stop to {fmt(price)} in MT5"
+            f"New SL: {fmt(price)}\n"
+            f"{pips:+.0f} pips locked\n"
+            f"{money(gained)} @ {lot:.2f} lot\n"
+            f"Action: move stop to {fmt(price)} in MT5"
         )
     if event == "TP3":
         return (
-            f"Update · 🟢 TP3 CLOSED\n"
+            f"✅ TP3 CLOSED\n"
             f"{head}\n"
-            f"Price  {fmt(price)}\n"
-            f"Result {pips_txt}  ·  {money(gained)} @ {lot:.2f} lot\n"
-            f"Status winner — signal done"
+            f"Price: {fmt(price)}\n"
+            f"+{pips:.0f} pips\n"
+            f"{money(gained)} @ {lot:.2f} lot\n"
+            f"Winner — signal done"
         )
     if event == "SL":
-        label = "lock / BE" if sig.get("sl_locked") or sig.get("tp1_hit") else "full stop"
+        full = not (sig.get("sl_locked") or sig.get("tp1_hit"))
+        title = "🛑 FIRST SL — SIGNAL CLOSED" if full else "🛑 SL HIT (trailed / lock)"
         return (
-            f"Update · SL HIT ({label})\n"
+            f"{title}\n"
             f"{head}\n"
-            f"Price  {fmt(price)}\n"
-            f"Result {pips_txt}  ·  {money(gained)} @ {lot:.2f} lot\n"
-            f"Status closed"
+            f"Price: {fmt(price)}\n"
+            f"{pips:+.0f} pips\n"
+            f"{money(gained)} @ {lot:.2f} lot\n"
+            f"Status: closed"
         )
     if event == "EXPIRED":
         return (
-            f"Update · TIMED OUT\n"
+            f"⏱ TIMED OUT\n"
             f"{head}\n"
-            f"Price  {fmt(price)}\n"
-            f"Mark   {pips_txt}  ·  {money(gained)} @ {lot:.2f} lot\n"
-            f"Status expired — TP3 / SL never hit"
+            f"Price: {fmt(price)}\n"
+            f"{pips:+.0f} pips\n"
+            f"{money(gained)} @ {lot:.2f} lot\n"
+            f"Status: expired — TP3 / SL never hit"
         )
     return (
-        f"Update · {event}\n"
+        f"📊 {event}\n"
         f"{head}\n"
-        f"Price  {fmt(price)}\n"
-        f"Result {pips_txt}  ·  {money(gained)} @ {lot:.2f} lot"
+        f"Price: {fmt(price)}\n"
+        f"{pips:+.0f} pips\n"
+        f"{money(gained)} @ {lot:.2f} lot"
     )
 
 
 def channel_event_message(sig, event, price):
     side, sym = sig["side"], sig.get("symbol") or SYMBOL
     pips = pips_between(side, sig["entry"], price, sym)
-    pips_txt = f"{pips:+.0f} pips"
-    head = f"✦ {BRAND_NAME} · {sym} {side}"
+    label = pretty_symbol(sym)
+    head = f"🔰 <b>{BRAND_NAME}</b>\n{side} {label}"
     if event == "TP1":
         return (
-            f"{head}\n"
-            f"🟢 TP1 @ {fmt(price)} · {pips_txt}\n"
-            f"Stop trailed · still running\n"
-            f"━━━━━━━━━━━━━━"
+            f"{head}\n\n"
+            f"✅ <b>TP1 HIT</b> @ {fmt(price)}\n"
+            f"+{pips:.0f} pips\n\n"
+            f"🛑 Stop trailed · still running to TP2 / TP3\n"
+            f"━━━━━━━━━━━━━━━━\n"
+            f"<b>{BRAND_NAME}</b>"
         )
     if event == "LOCK":
         return (
-            f"{head}\n"
-            f"Stop @ {fmt(price)}\n"
-            f"Locked {pips_txt} · watching 🟢 TP2 / 🟢 TP3\n"
-            f"━━━━━━━━━━━━━━"
+            f"{head}\n\n"
+            f"🛑 Stop @ {fmt(price)}\n"
+            f"{pips:+.0f} pips locked\n\n"
+            f"Watching TP2 / TP3\n"
+            f"━━━━━━━━━━━━━━━━\n"
+            f"<b>{BRAND_NAME}</b>"
         )
     if event == "TP2":
         return (
-            f"{head}\n"
-            f"🟢 TP2 @ {fmt(price)} · {pips_txt}\n"
-            f"Stop trailed · final target left\n"
-            f"━━━━━━━━━━━━━━"
+            f"{head}\n\n"
+            f"✅ <b>TP2 HIT</b> @ {fmt(price)}\n"
+            f"+{pips:.0f} pips\n\n"
+            f"🛑 Stop trailed · final target left\n"
+            f"━━━━━━━━━━━━━━━━\n"
+            f"<b>{BRAND_NAME}</b>"
         )
     if event == "LOCK2":
         return (
-            f"{head}\n"
-            f"Stop @ {fmt(price)}\n"
-            f"Locked {pips_txt} · watching 🟢 TP3\n"
-            f"━━━━━━━━━━━━━━"
+            f"{head}\n\n"
+            f"🛑 Stop @ {fmt(price)}\n"
+            f"{pips:+.0f} pips locked\n\n"
+            f"Watching TP3\n"
+            f"━━━━━━━━━━━━━━━━\n"
+            f"<b>{BRAND_NAME}</b>"
         )
     if event == "TP3":
         return (
-            f"{head}\n"
-            f"🟢 TP3 @ {fmt(price)} · {pips_txt}\n"
-            f"Trade closed\n"
-            f"━━━━━━━━━━━━━━"
+            f"{head}\n\n"
+            f"🎯🔥 <b>TP3 HIT</b> @ {fmt(price)}\n"
+            f"+{pips:.0f} pips\n\n"
+            f"✅ Trade closed\n"
+            f"━━━━━━━━━━━━━━━━\n"
+            f"<b>{BRAND_NAME}</b>"
         )
     if event == "SL":
-        label = "lock" if sig.get("sl_locked") or sig.get("tp1_hit") else "stop"
+        full = not (sig.get("sl_locked") or sig.get("tp1_hit"))
+        title = "FIRST STOP LOSS — SIGNAL CLOSED" if full else "STOP HIT (lock)"
         return (
-            f"{head}\n"
-            f"Stop hit ({label}) @ {fmt(price)}\n"
-            f"Result {pips_txt}\n"
+            f"{head}\n\n"
+            f"🚨🛑 <b>{title}</b>\n"
+            f"@ {fmt(price)}\n"
+            f"{pips:+.0f} pips\n\n"
             f"Trade closed\n"
-            f"━━━━━━━━━━━━━━"
+            f"━━━━━━━━━━━━━━━━\n"
+            f"<b>{BRAND_NAME}</b>"
         )
     if event == "EXPIRED":
         return (
-            f"{head}\n"
-            f"Timed out — no TP3 / SL in time\n"
-            f"Mark @ {fmt(price)} · {pips_txt}\n"
+            f"{head}\n\n"
+            f"⏱ Timed out — no TP3 / SL in time\n"
+            f"Mark @ {fmt(price)}\n"
+            f"{pips:+.0f} pips\n\n"
             f"Signal closed\n"
-            f"━━━━━━━━━━━━━━"
+            f"━━━━━━━━━━━━━━━━\n"
+            f"<b>{BRAND_NAME}</b>"
         )
-    return f"{head}\n{event} @ {fmt(price)} · {pips_txt}\n━━━━━━━━━━━━━━"
+    return (
+        f"{head}\n\n"
+        f"📊 {event} @ {fmt(price)}\n"
+        f"{pips:+.0f} pips\n"
+        f"━━━━━━━━━━━━━━━━\n"
+        f"<b>{BRAND_NAME}</b>"
+    )
 
 
 # Back-compat aliases used elsewhere if any
