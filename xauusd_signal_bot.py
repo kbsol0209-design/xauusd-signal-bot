@@ -1142,18 +1142,18 @@ def analyze(last_close, pred, last_candle):
                 grade = "RISKY"
             risk_tier = "core"
         elif gold_band == "soft":
-            # Check less: need strong early streak; skip weak RISKY.
+            # Selective vs core, but streak 2+ is enough.
             if streak < GOLD_SOFT_MIN_STREAK:
                 grade = None
                 skip_reason = (
                     f"gold 60-75% needs streak {GOLD_SOFT_MIN_STREAK}+ "
                     f"(have {streak}) — selective band"
                 )
+            elif grade is None and move > 0 and rr >= min_rr:
+                grade = "RISKY"
+                risk_tier = "soft"
             elif grade is None:
                 skip_reason = "gold 60-75% not strong enough"
-            elif grade == "RISKY" and streak < GUARANTEED_STREAK:
-                grade = None
-                skip_reason = "gold 60-75% skips weak RISKY (need SAFE/GUARANTEED or stronger streak)"
             else:
                 risk_tier = "soft"
         elif gold_band == "outer":
