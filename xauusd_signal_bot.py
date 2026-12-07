@@ -120,8 +120,8 @@ BTC_MIN_RR = float(os.getenv("BTC_MIN_RR", "1.0"))
 BTC_EXPIRE_MULT = float(os.getenv("BTC_EXPIRE_MULT", "2.0"))
 # Prefer earlier TP1 on BTC so more trades resolve before timeout.
 BTC_TP1_FRAC = float(os.getenv("BTC_TP1_FRAC", "0.35"))
-# Gold journal: edge in 60–90% agree; SAFE/GUARANTEED were the worst grades.
-GOLD_MIN_AGREE = float(os.getenv("GOLD_MIN_AGREE", "0.60"))
+# Gold journal: only 75–90% is +EV (100% / +47 pips). 60–75% and 90%+ lose.
+GOLD_MIN_AGREE = float(os.getenv("GOLD_MIN_AGREE", "0.75"))
 GOLD_MAX_AGREE = float(os.getenv("GOLD_MAX_AGREE", "0.90"))
 GOLD_BAN_HIGH_AGREE = os.getenv("GOLD_BAN_HIGH_AGREE", "1").strip() not in (
     "0", "false", "False", "no",
