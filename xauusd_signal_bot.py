@@ -140,8 +140,14 @@ LOT_MULT_GUARANTEED = float(os.getenv("LOT_MULT_GUARANTEED", "1.5"))
 LOT_MULT_SAFE = float(os.getenv("LOT_MULT_SAFE", "1.0"))
 LOT_MULT_RISKY = float(os.getenv("LOT_MULT_RISKY", "0.5"))
 LOT_MIN = float(os.getenv("LOT_MIN", "0.01"))
-# $ per 1.00 price move per 1.00 lot. Crypto CFDs on many Exness accounts ≈ 1.
+# $ per 1.00 price move per 1.00 lot.
+# Crypto Exness CFDs ≈ $1. Gold XAUUSD: 0.01 lot ≈ $1 per $1 move → $100 per full lot.
 USD_PER_PRICE_PER_LOT = float(os.getenv("USD_PER_PRICE_PER_LOT", "1"))
+GOLD_USD_PER_PRICE_PER_LOT = float(os.getenv("GOLD_USD_PER_PRICE_PER_LOT", "100"))
+# Spot gold feed (Exness-like). Yahoo GC=F is futures and can sit ~$20–40 above spot.
+GOLD_SPOT_URL = os.getenv("GOLD_SPOT_URL", "https://api.gold-api.com/price/XAU").strip()
+GOLD_BASIS_CACHE_SECONDS = float(os.getenv("GOLD_BASIS_CACHE_SECONDS", "30"))
+_gold_spot_cache = {"price": None, "ts": 0.0}
 
 POLL_SECONDS = int(os.getenv("POLL_SECONDS", "15"))
 EXPIRE_HOURS = float(os.getenv("EXPIRE_HOURS", "4"))  # hard cap; live expire uses forecast horizon too
@@ -177,6 +183,18 @@ def is_crypto(symbol=None):
 
 def is_btc(symbol=None):
     return "BTC" in (symbol or SYMBOL).upper()
+
+
+def is_gold(symbol=None):
+    sym = (symbol or SYMBOL).upper()
+    return "XAU" in sym or "GOLD" in sym
+
+
+def usd_per_price_per_lot(symbol=None):
+    """Contract $ sensitivity for P/L estimates (per 1.00 lot, $1.00 price move)."""
+    if is_gold(symbol):
+        return GOLD_USD_PER_PRICE_PER_LOT
+    return USD_PER_PRICE_PER_LOT
 
 
 def yahoo_ticker(symbol=None):
@@ -255,7 +273,7 @@ def cancel_active_trade(state, reason):
     send(
         f"Stopped watching {sig['side']} {sym} ({reason})\n"
         f"Entry {fmt(sig['entry'])} → now {fmt(mark)} "
-        f"(~{money(pnl_usd(sig['entry'], mark, sig['side']))} if closed here).\n"
+        f"(~{money(pnl_usd(sig['entry'], mark, sig['side'], lot_of(sig), sym))} if closed here).\n"
         f"No more TP/SL alerts for that signal."
     )
     JOURNAL.trade_event(sig.get("id"), "CANCELLED", mark)
@@ -263,7 +281,7 @@ def cancel_active_trade(state, reason):
         sig.get("id"),
         "CANCELLED",
         points_between(sig["side"], sig["entry"], mark),
-        pnl_usd(sig["entry"], mark, sig["side"]),
+        pnl_usd(sig["entry"], mark, sig["side"], lot_of(sig), sym),
     )
     state["active"] = None
     log.info("Cancelled active %s %s (%s)", sig["side"], sym, reason)
@@ -396,6 +414,54 @@ def _yahoo_download(ticker, tf_min, retries=3, min_rows=None):
     raise RuntimeError(f"Yahoo failed for {ticker} after retries: {last_err}")
 
 
+def fetch_gold_spot():
+    """Live spot XAUUSD-ish quote (closer to Exness than Yahoo GC=F futures)."""
+    now = time.time()
+    if (
+        _gold_spot_cache["price"] is not None
+        and now - _gold_spot_cache["ts"] < GOLD_BASIS_CACHE_SECONDS
+    ):
+        return float(_gold_spot_cache["price"])
+    response = requests.get(GOLD_SPOT_URL, timeout=10)
+    response.raise_for_status()
+    data = response.json()
+    price = data.get("price") or data.get("ask") or data.get("bid")
+    if price is None and isinstance(data, list) and data:
+        price = data[0].get("price")
+    if price is None:
+        raise RuntimeError(f"Gold spot feed missing price: {data}")
+    price = float(price)
+    _gold_spot_cache["price"] = price
+    _gold_spot_cache["ts"] = now
+    return price
+
+
+def align_gold_candles_to_spot(df):
+    """
+    Shift Yahoo GC=F OHLC by (spot − last futures close) so levels match Exness-ish spot.
+    Shape/volatility for Kronos stays the same; only the absolute level moves.
+    """
+    if df is None or df.empty:
+        return df
+    try:
+        spot = fetch_gold_spot()
+    except Exception as exc:
+        log.warning("Gold spot feed failed (%s) — using raw GC=F", exc)
+        return df
+    futures_last = float(df["close"].iloc[-1])
+    basis = spot - futures_last
+    if abs(basis) < 0.05:
+        return df
+    out = df.copy()
+    for col in ("open", "high", "low", "close"):
+        out[col] = out[col].astype(float) + basis
+    log.info(
+        "Gold basis adjust: GC=F %.2f → spot %.2f (shift %+.2f)",
+        futures_last, spot, basis,
+    )
+    return out
+
+
 def get_candles(tf_min, n=200, symbol=None):
     """Candles with time (UTC), open, high, low, close, volume."""
     sym = symbol or SYMBOL
@@ -414,17 +480,25 @@ def get_candles(tf_min, n=200, symbol=None):
     else:
         ticker = yahoo_ticker(sym)
         df = _yahoo_download(ticker, tf_min, min_rows=max(n, LOOKBACK + 5)).tail(n).reset_index(drop=True)
+        if is_gold(sym):
+            df = align_gold_candles_to_spot(df)
     _candle_cache[cache_key] = df
     return df
 
 
 def latest_price():
-    """(bid, ask). Yahoo has no spread, so both are the last close."""
+    """(bid, ask). Without MT5: gold uses spot API; crypto uses Yahoo last close."""
     if HAVE_MT5:
         tick = mt5.symbol_info_tick(SYMBOL)
         if tick is None:
             raise RuntimeError(f"No tick for {SYMBOL}")
         return float(tick.bid), float(tick.ask)
+    if is_gold():
+        try:
+            spot = fetch_gold_spot()
+            return spot, spot
+        except Exception as exc:
+            log.warning("Gold spot unavailable (%s) — falling back to candles", exc)
     price = float(get_candles(1, 5)["close"].iloc[-1])
     return price, price
 
@@ -1336,10 +1410,10 @@ def lot_of(sig):
     return suggested_lot(sig.get("grade"))
 
 
-def pnl_usd(entry, exit_price, side, lot=None):
-    """Estimated account $ at the given lot (defaults to SAFE LOT_SIZE)."""
+def pnl_usd(entry, exit_price, side, lot=None, symbol=None):
+    """Estimated account $ at the given lot (gold $100/lot/$1, crypto ~$1/lot/$1)."""
     move = price_move_usd(entry, exit_price, side)
-    return move * USD_PER_PRICE_PER_LOT * float(lot if lot is not None else LOT_SIZE)
+    return move * usd_per_price_per_lot(symbol) * float(lot if lot is not None else LOT_SIZE)
 
 
 def money(n):
@@ -1360,10 +1434,10 @@ def owner_signal_message(sig):
     side_mark = "🟢" if side == "BUY" else "🔴"
     lot = lot_of(sig)
     tp3 = sig.get("tp3", sig["tp2"])
-    tp1_usd = pnl_usd(sig["entry"], sig["tp1"], side, lot)
-    tp2_usd = pnl_usd(sig["entry"], sig["tp2"], side, lot)
-    tp3_usd = pnl_usd(sig["entry"], tp3, side, lot)
-    sl_usd = pnl_usd(sig["entry"], sig["sl"], side, lot)
+    tp1_usd = pnl_usd(sig["entry"], sig["tp1"], side, lot, sym)
+    tp2_usd = pnl_usd(sig["entry"], sig["tp2"], side, lot, sym)
+    tp3_usd = pnl_usd(sig["entry"], tp3, side, lot, sym)
+    sl_usd = pnl_usd(sig["entry"], sig["sl"], side, lot, sym)
     tp1_pts = float(sig.get("tp1_points") or pts_from_entry(sig, sig["tp1"]))
     tp2_pts = float(sig.get("tp2_points") or pts_from_entry(sig, sig["tp2"]))
     tp3_pts = float(sig.get("tp3_points") or pts_from_entry(sig, tp3))
@@ -1451,7 +1525,7 @@ def _tp_hype(level):
 def owner_event_message(sig, event, price):
     side, sym = sig["side"], sig.get("symbol") or SYMBOL
     lot = lot_of(sig)
-    gained = pnl_usd(sig["entry"], price, side, lot)
+    gained = pnl_usd(sig["entry"], price, side, lot, sym)
     pts = points_between(side, sig["entry"], price)
     pts_txt = f"{pts:+.0f} pts"
     head = f"{side} {sym} · {sig.get('grade') or '—'}"
@@ -1769,7 +1843,7 @@ def step(state):
                 sig.get("id"),
                 outcome,
                 points_between(sig["side"], sig["entry"], sig["exit"]),
-                pnl_usd(sig["entry"], sig["exit"], sig["side"]),
+                pnl_usd(sig["entry"], sig["exit"], sig["side"], lot_of(sig), sig.get("symbol") or SYMBOL),
             )
             mins = 5 if outcome in ("TP2", "TP3") else COOLDOWN_MINUTES
             state["cooldown_until"] = (
