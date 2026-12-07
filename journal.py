@@ -366,9 +366,18 @@ JOURNAL = Journal()
 GRADES = ["GUARANTEED", "SAFE", "RISKY"]
 
 
+def _as_pips(part):
+    """Journal stores POINT units (0.01). Gold display pip is 0.1 → divide by 10."""
+    pts = part["result_pts"].astype(float)
+    if "symbol" in part.columns:
+        gold = part["symbol"].astype(str).str.upper().str.contains("XAU|GOLD", regex=True, na=False)
+        pts = pts.where(~gold, pts / 10.0)
+    return pts
+
+
 def _outcome_line(label, part):
     n = len(part)
-    pts = part["result_pts"].astype(float)
+    pts = _as_pips(part)
     wins = int((pts > 0).sum())
     out = part["outcome"]
     return (
@@ -415,8 +424,9 @@ def summarize_scans(df, title):
     for label in labels:
         part = done[done["agree_b"] == label]
         if len(part):
-            wr = 100.0 * (part["result_pts"] > 0).mean()
-            lines.append(f"  {label}: {len(part)} | win {wr:.0f}% | avg {part['result_pts'].mean():+.0f} pips")
+            pips = _as_pips(part)
+            wr = 100.0 * (pips > 0).mean()
+            lines.append(f"  {label}: {len(part)} | win {wr:.0f}% | avg {pips.mean():+.0f} pips")
     return "\n".join(lines)
 
 

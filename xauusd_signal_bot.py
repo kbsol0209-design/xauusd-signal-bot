@@ -161,6 +161,8 @@ LOT_MIN = float(os.getenv("LOT_MIN", "0.01"))
 # Crypto Exness CFDs ≈ $1. Gold XAUUSD: 0.01 lot ≈ $1 per $1 move → $100 per full lot.
 USD_PER_PRICE_PER_LOT = float(os.getenv("USD_PER_PRICE_PER_LOT", "1"))
 GOLD_USD_PER_PRICE_PER_LOT = float(os.getenv("GOLD_USD_PER_PRICE_PER_LOT", "100"))
+# Gold pip = 0.1 on price → 10 pips = $1 move = ~$1 @ 0.01 lot (Exness).
+GOLD_PIP_SIZE = float(os.getenv("GOLD_PIP_SIZE", "0.1"))
 # Spot gold feed (Exness-like). Yahoo GC=F is futures and can sit ~$20–40 above spot.
 GOLD_SPOT_URL = os.getenv("GOLD_SPOT_URL", "https://api.gold-api.com/price/XAU").strip()
 GOLD_BASIS_CACHE_SECONDS = float(os.getenv("GOLD_BASIS_CACHE_SECONDS", "30"))
@@ -212,6 +214,24 @@ def usd_per_price_per_lot(symbol=None):
     if is_gold(symbol):
         return GOLD_USD_PER_PRICE_PER_LOT
     return USD_PER_PRICE_PER_LOT
+
+
+def pip_size(symbol=None):
+    """Display pip size. Gold: 0.1 (10 pips = $1). Crypto: chart point."""
+    if is_gold(symbol):
+        return GOLD_PIP_SIZE if GOLD_PIP_SIZE > 0 else 0.1
+    return POINT if POINT > 0 else 0.01
+
+
+def points_to_pips(points, symbol=None):
+    """Convert internal POINT units to display pips."""
+    return float(points) * POINT / pip_size(symbol)
+
+
+def pips_between(side, entry, exit_price, symbol=None):
+    """Signed pip distance using the symbol's pip size."""
+    direction = 1 if side == "BUY" else -1
+    return (float(exit_price) - float(entry)) * direction / pip_size(symbol)
 
 
 def yahoo_ticker(symbol=None):
@@ -719,7 +739,7 @@ def switch_symbol(state, alias):
         f"Switched {old} → {SYMBOL} ({tf_note})\n"
         f"Data: {source}\n"
         f"Chart: M{SIGNAL_TF_MIN} · Kronos next {PRED_LEN * SIGNAL_TF_MIN} min\n"
-        f"1 pip = {POINT} (SL {SL_POINTS} pips ≈ ${SL_POINTS * POINT:.2f} on price)\n"
+        f"1 pip = {pip_size():.2f} (10 pips ≈ $1 @ 0.01 lot on gold)\n"
         f"{status.upper()} — {detail}\n\n"
         f"Auto entries continue on {SYMBOL}. Change chart with /m1 or /m5. {hint}"
     )
@@ -1002,9 +1022,9 @@ def analyze(last_close, pred, last_candle):
                 skip = "BTC filters not met"
             reason = (
                 f"M{SIGNAL_TF_MIN} scan | Kronos next {PRED_LEN * SIGNAL_TF_MIN} min: "
-                f"{end_pts:+.0f} pips, streak {streak}/{GUARANTEED_STREAK}, "
-                f"{with_it}/{len(closes)} with it ({agree:.0%}), adverse {adverse_pts:.0f}, "
-                f"SL {sl_pts} pips | SKIP: {skip}"
+                f"{points_to_pips(end_pts):+.0f} pips, streak {streak}/{GUARANTEED_STREAK}, "
+                f"{with_it}/{len(closes)} with it ({agree:.0%}), adverse {points_to_pips(adverse_pts):.0f}, "
+                f"SL {points_to_pips(sl_pts):.0f} pips | SKIP: {skip}"
             )
             return {
                 "side": side,
@@ -1044,9 +1064,9 @@ def analyze(last_close, pred, last_candle):
                 skip = f"gold agree {agree:.0%} < {GOLD_MIN_AGREE:.0%}"
             reason = (
                 f"M{SIGNAL_TF_MIN} scan | Kronos next {PRED_LEN * SIGNAL_TF_MIN} min: "
-                f"{end_pts:+.0f} pips, streak {streak}/{GUARANTEED_STREAK}, "
-                f"{with_it}/{len(closes)} with it ({agree:.0%}), adverse {adverse_pts:.0f}, "
-                f"SL {sl_pts} pips | SKIP: {skip}"
+                f"{points_to_pips(end_pts):+.0f} pips, streak {streak}/{GUARANTEED_STREAK}, "
+                f"{with_it}/{len(closes)} with it ({agree:.0%}), adverse {points_to_pips(adverse_pts):.0f}, "
+                f"SL {points_to_pips(sl_pts):.0f} pips | SKIP: {skip}"
             )
             return {
                 "side": side,
@@ -1131,9 +1151,9 @@ def analyze(last_close, pred, last_candle):
         candle_note = "NO"
     reason = (
         f"M{SIGNAL_TF_MIN} scan | Kronos next {PRED_LEN * SIGNAL_TF_MIN} min: "
-        f"{end_pts:+.0f} pips, streak {streak}/{GUARANTEED_STREAK}, "
-        f"{with_it}/{len(closes)} with it ({agree:.0%}), adverse {adverse_pts:.0f}, "
-        f"SL {sl_pts} pips, RR {rr:.2f}, candle {candle_note}"
+        f"{points_to_pips(end_pts):+.0f} pips, streak {streak}/{GUARANTEED_STREAK}, "
+        f"{with_it}/{len(closes)} with it ({agree:.0%}), adverse {points_to_pips(adverse_pts):.0f}, "
+        f"SL {points_to_pips(sl_pts):.0f} pips, RR {rr:.2f}, candle {candle_note}"
     )
     if grade is None:
         if REQUIRE_CANDLE and not confirmed:
@@ -1521,6 +1541,11 @@ def pts_from_entry(sig, level_price):
     return abs(float(level_price) - float(sig["entry"])) / POINT
 
 
+def pips_from_entry(sig, level_price):
+    sym = sig.get("symbol") or SYMBOL
+    return abs(float(level_price) - float(sig["entry"])) / pip_size(sym)
+
+
 def owner_signal_message(sig):
     """Private DM: organized card with suggested lot."""
     grade = sig.get("grade") or "SAFE"
@@ -1534,10 +1559,10 @@ def owner_signal_message(sig):
     tp2_usd = pnl_usd(sig["entry"], sig["tp2"], side, lot, sym)
     tp3_usd = pnl_usd(sig["entry"], tp3, side, lot, sym)
     sl_usd = pnl_usd(sig["entry"], sig["sl"], side, lot, sym)
-    tp1_pts = float(sig.get("tp1_points") or pts_from_entry(sig, sig["tp1"]))
-    tp2_pts = float(sig.get("tp2_points") or pts_from_entry(sig, sig["tp2"]))
-    tp3_pts = float(sig.get("tp3_points") or pts_from_entry(sig, tp3))
-    sl_pts = float(sig.get("sl_points") or pts_from_entry(sig, sig["sl"]))
+    tp1_pips = pips_from_entry(sig, sig["tp1"])
+    tp2_pips = pips_from_entry(sig, sig["tp2"])
+    tp3_pips = pips_from_entry(sig, tp3)
+    sl_pips = pips_from_entry(sig, sig["sl"])
     marked = ""
     if is_gold(sym) and GOLD_MARK_SAFE_GUARANTEED and grade in ("SAFE", "GUARANTEED"):
         marked = "\n⚠️ Marked grade — size down if unsure.\n"
@@ -1551,10 +1576,10 @@ def owner_signal_message(sig):
         f"Suggested lot  {lot:.2f}  ({grade} · SAFE base {LOT_SIZE:.2f})\n\n"
         f"Levels\n"
         f"Entry  {fmt(sig['entry'])}\n"
-        f"SL     {fmt(sig['sl'])}   {sl_pts:.0f} pips   risk {money(sl_usd)}\n"
-        f"🟢 TP1  {fmt(sig['tp1'])}   +{tp1_pts:.0f} pips   {money(tp1_usd)}\n"
-        f"🟢 TP2  {fmt(sig['tp2'])}   +{tp2_pts:.0f} pips   {money(tp2_usd)}\n"
-        f"🟢 TP3  {fmt(tp3)}   +{tp3_pts:.0f} pips   {money(tp3_usd)}\n\n"
+        f"SL     {fmt(sig['sl'])}   {sl_pips:.0f} pips   risk {money(sl_usd)}\n"
+        f"🟢 TP1  {fmt(sig['tp1'])}   +{tp1_pips:.0f} pips   {money(tp1_usd)}\n"
+        f"🟢 TP2  {fmt(sig['tp2'])}   +{tp2_pips:.0f} pips   {money(tp2_usd)}\n"
+        f"🟢 TP3  {fmt(tp3)}   +{tp3_pips:.0f} pips   {money(tp3_usd)}\n\n"
         f"Plan\n"
         f"TP1 → trail stop · TP2 → trail stop · hold to TP3 or SL."
     )
@@ -1565,10 +1590,10 @@ def channel_signal_message(sig):
     side = sig["side"]
     sym = sig.get("symbol") or SYMBOL
     arrow = "🟢 ▲ BUY" if side == "BUY" else "🔴 ▼ SELL"
-    tp1_pts = float(sig.get("tp1_points") or pts_from_entry(sig, sig["tp1"]))
-    tp2_pts = float(sig.get("tp2_points") or pts_from_entry(sig, sig["tp2"]))
-    tp3_pts = float(sig.get("tp3_points") or pts_from_entry(sig, sig.get("tp3", sig["tp2"])))
-    sl_pts = float(sig.get("sl_points") or pts_from_entry(sig, sig["sl"]))
+    tp1_pips = pips_from_entry(sig, sig["tp1"])
+    tp2_pips = pips_from_entry(sig, sig["tp2"])
+    tp3_pips = pips_from_entry(sig, sig.get("tp3", sig["tp2"]))
+    sl_pips = pips_from_entry(sig, sig["sl"])
     tp3 = sig.get("tp3", sig["tp2"])
     return (
         f"✦ {BRAND_NAME}\n"
@@ -1580,8 +1605,8 @@ def channel_signal_message(sig):
         f"🟢 TP2    {fmt(sig['tp2'])}\n"
         f"🟢 TP3    {fmt(tp3)}\n\n"
         f"Δ Pips\n"
-        f"  🟢 TP1  +{tp1_pts:.0f}   🟢 TP2  +{tp2_pts:.0f}   🟢 TP3  +{tp3_pts:.0f}\n"
-        f"  SL   −{sl_pts:.0f}\n\n"
+        f"  🟢 TP1  +{tp1_pips:.0f}   🟢 TP2  +{tp2_pips:.0f}   🟢 TP3  +{tp3_pips:.0f}\n"
+        f"  SL   −{sl_pips:.0f}\n\n"
         f"Live until Stop or TP3.\n"
         f"━━━━━━━━━━━━━━\n"
         f"{BRAND_NAME}"
@@ -1608,8 +1633,8 @@ def owner_event_message(sig, event, price):
     side, sym = sig["side"], sig.get("symbol") or SYMBOL
     lot = lot_of(sig)
     gained = pnl_usd(sig["entry"], price, side, lot, sym)
-    pts = points_between(side, sig["entry"], price)
-    pips_txt = f"{pts:+.0f} pips"
+    pips = pips_between(side, sig["entry"], price, sym)
+    pips_txt = f"{pips:+.0f} pips"
     head = f"{side} {sym} · {sig.get('grade') or '—'}"
     if event == "TP1":
         return (
@@ -1678,8 +1703,8 @@ def owner_event_message(sig, event, price):
 
 def channel_event_message(sig, event, price):
     side, sym = sig["side"], sig.get("symbol") or SYMBOL
-    pts = points_between(side, sig["entry"], price)
-    pips_txt = f"{pts:+.0f} pips"
+    pips = pips_between(side, sig["entry"], price, sym)
+    pips_txt = f"{pips:+.0f} pips"
     head = f"✦ {BRAND_NAME} · {sym} {side}"
     if event == "TP1":
         return (
