@@ -1247,6 +1247,7 @@ def lock_sl_price(t, anchor_price):
 
 def _apply_bar(t, hi, lo, ct, events, lock_time):
     """One OHLC bar (or live tick hi/lo) against open trade. Mutates t, appends events."""
+    update_excursion(t, hi, lo)
     buy = t["side"] == "BUY"
     tp3 = float(t["tp3"]) if t.get("tp3") is not None else float(t["tp2"])
     tp1_hit = hi >= t["tp1"] if buy else lo <= t["tp1"]
@@ -1369,6 +1370,82 @@ def event_report_price(sig, event):
     return float(sig.get("exit", sig["sl"]))
 
 
+def _pips_remaining_to(side, price, target, symbol=None):
+    """How many pips still needed to tag target from price (0 = at/through)."""
+    price, target = float(price), float(target)
+    if side == "BUY":
+        need = (target - price) / pip_size(symbol)
+    else:
+        need = (price - target) / pip_size(symbol)
+    return max(0.0, need)
+
+
+def update_excursion(sig, hi, lo):
+    """Track MFE/MAE and closest approach to each TP while the trade is open."""
+    entry = float(sig["entry"])
+    sym = sig.get("symbol") or SYMBOL
+    side = sig["side"]
+    hi, lo = float(hi), float(lo)
+    fav = hi if side == "BUY" else lo
+    adv = lo if side == "BUY" else hi
+
+    if sig.get("mfe_price") is None:
+        sig["mfe_price"] = fav
+        sig["mae_price"] = adv
+    else:
+        if side == "BUY":
+            sig["mfe_price"] = max(float(sig["mfe_price"]), fav)
+            sig["mae_price"] = min(float(sig["mae_price"]), adv)
+        else:
+            sig["mfe_price"] = min(float(sig["mfe_price"]), fav)
+            sig["mae_price"] = max(float(sig["mae_price"]), adv)
+
+    sig["mfe_pips"] = abs(pips_between(side, entry, sig["mfe_price"], sym))
+    sig["mae_pips"] = abs(pips_between(side, entry, sig["mae_price"], sym))
+    # If adverse went against us, mae is negative conceptually — store magnitude.
+    if side == "BUY" and float(sig["mae_price"]) > entry:
+        sig["mae_pips"] = 0.0
+    if side == "SELL" and float(sig["mae_price"]) < entry:
+        sig["mae_pips"] = 0.0
+    if side == "BUY" and float(sig["mfe_price"]) < entry:
+        sig["mfe_pips"] = 0.0
+    if side == "SELL" and float(sig["mfe_price"]) > entry:
+        sig["mfe_pips"] = 0.0
+
+    for key, level in (
+        ("peak_pips_to_tp1", sig["tp1"]),
+        ("peak_pips_to_tp2", sig["tp2"]),
+        ("peak_pips_to_tp3", sig.get("tp3", sig["tp2"])),
+    ):
+        rem = _pips_remaining_to(side, fav, level, sym)
+        prev = sig.get(key)
+        sig[key] = rem if prev is None else min(float(prev), rem)
+
+
+def excursion_snapshot(sig, at_price=None):
+    """Dict stored on close / events: how far from TPs, best/worst excursion."""
+    sym = sig.get("symbol") or SYMBOL
+    side = sig["side"]
+    px = float(at_price if at_price is not None else sig.get("exit", sig["entry"]))
+    tp3 = float(sig.get("tp3", sig["tp2"]))
+    return {
+        "exit_price": px,
+        "mfe_price": sig.get("mfe_price"),
+        "mae_price": sig.get("mae_price"),
+        "mfe_pips": sig.get("mfe_pips"),
+        "mae_pips": sig.get("mae_pips"),
+        "pips_from_tp1": _pips_remaining_to(side, px, sig["tp1"], sym),
+        "pips_from_tp2": _pips_remaining_to(side, px, sig["tp2"], sym),
+        "pips_from_tp3": _pips_remaining_to(side, px, tp3, sym),
+        "peak_pips_to_tp1": sig.get("peak_pips_to_tp1"),
+        "peak_pips_to_tp2": sig.get("peak_pips_to_tp2"),
+        "peak_pips_to_tp3": sig.get("peak_pips_to_tp3"),
+        "tp1_hit": bool(sig.get("tp1_hit")),
+        "tp2_hit": bool(sig.get("tp2_hit")),
+        "sl_locked": bool(sig.get("sl_locked")),
+    }
+
+
 def points_between(side, entry, exit_price):
     direction = 1 if side == "BUY" else -1
     return (float(exit_price) - float(entry)) / POINT * direction
@@ -1451,7 +1528,72 @@ def trade_from_row(row):
 
 
 # ------------------------------------------------------------------ journal
-def stats_text(days=14):
+def _barrier_chance(side, price, stop, target):
+    """
+    Rough P(hit target before stop) from current price (equal-vol random-walk barriers).
+    Not a guarantee — just a live distance score for /stats.
+    """
+    price, stop, target = float(price), float(stop), float(target)
+    if side == "BUY":
+        to_sl = price - stop
+        to_tp = target - price
+    else:
+        to_sl = stop - price
+        to_tp = price - target
+    if to_tp <= 0:
+        return 100.0  # already at/through target
+    if to_sl <= 0:
+        return 0.0  # already at/through stop
+    return 100.0 * to_sl / (to_sl + to_tp)
+
+
+def open_signal_stats_block(sig):
+    """Live open-trade snapshot for /stats: entry, now, floating, TP chances."""
+    if not sig or sig.get("status") == "closed":
+        return ""
+    side = sig["side"]
+    sym = sig.get("symbol") or SYMBOL
+    try:
+        bid, ask = latest_price()
+        now_px = (float(bid) + float(ask)) / 2.0
+    except Exception as exc:
+        return f"Open signal: {side} {pretty_symbol(sym)} — price unavailable ({exc})\n\n"
+
+    entry = float(sig["entry"])
+    sl = float(sig["sl"])
+    tp1 = float(sig["tp1"])
+    tp2 = float(sig["tp2"])
+    tp3 = float(sig.get("tp3", tp2))
+    lot = lot_of(sig)
+    float_pips = pips_between(side, entry, now_px, sym)
+    float_usd = pnl_usd(entry, now_px, side, lot, sym)
+    age_m = (pd.Timestamp.now(tz="UTC") - pd.Timestamp(sig["time"])).total_seconds() / 60
+
+    c1 = _barrier_chance(side, now_px, sl, tp1)
+    c2 = _barrier_chance(side, now_px, sl, tp2)
+    c3 = _barrier_chance(side, now_px, sl, tp3)
+    # If TP1 already tagged, bump TP1 to 100 and use current trail SL for further TPs.
+    if sig.get("tp1_hit"):
+        c1 = 100.0
+    if sig.get("tp2_hit"):
+        c2 = 100.0
+
+    next_tp = "TP3" if sig.get("tp2_hit") else ("TP2" if sig.get("tp1_hit") else "TP1")
+    return (
+        f"Open signal (live)\n"
+        f"{side} {pretty_symbol(sym)} · {sig.get('grade') or '—'} · M{SIGNAL_TF_MIN}\n"
+        f"Entry:  {fmt(entry)}\n"
+        f"Now:    {fmt(now_px)}  ({float_pips:+.0f} pips · {money(float_usd)} @ {lot:.2f})\n"
+        f"SL:     {fmt(sl)}\n"
+        f"TP1:    {fmt(tp1)}  · chance ~{c1:.0f}%\n"
+        f"TP2:    {fmt(tp2)}  · chance ~{c2:.0f}%\n"
+        f"TP3:    {fmt(tp3)}  · chance ~{c3:.0f}%\n"
+        f"Next target: {next_tp} · open {age_m:.0f} min\n"
+        f"(Chance = distance score vs SL, not a promise.)\n\n"
+    )
+
+
+def stats_text(days=14, state=None):
     since = pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=days)
     trades = JOURNAL.fetch_df(
         "SELECT * FROM trades WHERE symbol=%s AND outcome IS NOT NULL AND outcome <> 'open' "
@@ -1462,8 +1604,12 @@ def stats_text(days=14):
         "SELECT * FROM scans WHERE source='live' AND symbol=%s AND start_at >= %s",
         (SYMBOL, since),
     )
+    open_block = ""
+    if state and state.get("active"):
+        open_block = open_signal_stats_block(state.get("active"))
     return (
         f"{SYMBOL} — last {days} days ({JOURNAL.describe()})\n\n"
+        + open_block
         + summarize_trades(trades)
         + "\n\n"
         + summarize_scans(scans, "Every scan incl. skipped (what would have happened):")
@@ -2005,7 +2151,7 @@ def poll_telegram_commands(state):
             send(f"Last scan on {SYMBOL} M{SIGNAL_TF_MIN}:\n{last}")
         elif cmd in ("/stats", "/journal", "/db"):
             resolve_shadow_scans(state, force=True)
-            send(stats_text())
+            send(stats_text(state=state))
         elif cmd in ("/backtest", "/bt"):
             send(backtest_text())
 
@@ -2083,22 +2229,39 @@ def step(state):
                 except Exception as m1_exc:
                     log.debug("M1 watch failed: %s", m1_exc)
 
+            if last_px is not None and sig.get("status") != "closed":
+                update_excursion(sig, last_px, last_px)
+
             if events:
                 for event in events:
                     price = event_report_price(sig, event)
+                    snap = excursion_snapshot(sig, price)
+                    note = None
+                    if event == "SL":
+                        note = (
+                            f"SL near-miss: peak was {snap.get('peak_pips_to_tp1')} pips from TP1, "
+                            f"closed {snap.get('pips_from_tp1')} pips short of TP1, "
+                            f"MFE {snap.get('mfe_pips')} / MAE {snap.get('mae_pips')} pips"
+                        )
                     send_event_alert(sig, event, price)
-                    JOURNAL.trade_event(sig.get("id"), event, price, sl=sig["sl"])
+                    JOURNAL.trade_event(
+                        sig.get("id"), event, price, sl=sig["sl"],
+                        extras={**snap, "note": note},
+                    )
             elif last_px is not None:
                 to_tp1 = abs(sig["tp1"] - last_px) / POINT
                 to_sl = abs(sig["sl"] - last_px) / POINT
                 log.info(
-                    "watching %s %s entry=%s last=%s | %.0f pts to TP1 · %.0f pts to SL · age %.0f min",
+                    "watching %s %s entry=%s last=%s | %.0f pts to TP1 · %.0f pts to SL · "
+                    "MFE %.0f MAE %.0f · age %.0f min",
                     sig["side"],
                     sig.get("symbol") or SYMBOL,
                     fmt(sig["entry"]),
                     fmt(last_px),
                     to_tp1,
                     to_sl,
+                    float(sig.get("mfe_pips") or 0),
+                    float(sig.get("mae_pips") or 0),
                     (pd.Timestamp.now(tz="UTC") - pd.Timestamp(sig["time"])).total_seconds() / 60,
                 )
         except Exception as exc:
@@ -2117,11 +2280,13 @@ def step(state):
             sig.update(status="closed", exit_reason="EXPIRED", exit=float(mark))
         if sig["status"] == "closed":
             outcome = "EXPIRED" if sig.get("exit_reason") == "EXPIRED" else outcome_of(sig)
+            exit_px = float(sig["exit"])
             JOURNAL.close_trade(
                 sig.get("id"),
                 outcome,
-                points_between(sig["side"], sig["entry"], sig["exit"]),
-                pnl_usd(sig["entry"], sig["exit"], sig["side"], lot_of(sig), sig.get("symbol") or SYMBOL),
+                points_between(sig["side"], sig["entry"], exit_px),
+                pnl_usd(sig["entry"], exit_px, sig["side"], lot_of(sig), sig.get("symbol") or SYMBOL),
+                extras=excursion_snapshot(sig, exit_px),
             )
             mins = 5 if outcome in ("TP2", "TP3", "TP2_LOCK", "TP1_LOCK") else COOLDOWN_MINUTES
             state["cooldown_until"] = (

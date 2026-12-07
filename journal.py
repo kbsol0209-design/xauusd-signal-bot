@@ -35,17 +35,34 @@ SCHEMA = [
         sl DOUBLE PRECISION,
         tp1 DOUBLE PRECISION,
         tp2 DOUBLE PRECISION,
+        tp3 DOUBLE PRECISION,
         sl_points DOUBLE PRECISION,
         tp1_points DOUBLE PRECISION,
         tp2_points DOUBLE PRECISION,
+        tp3_points DOUBLE PRECISION,
         agree DOUBLE PRECISION,
         rr DOUBLE PRECISION,
         reason TEXT,
+        lot DOUBLE PRECISION,
+        gold_band TEXT,
+        risk_tier TEXT,
         outcome TEXT,
         tp1_hit BOOLEAN DEFAULT FALSE,
+        tp2_hit BOOLEAN DEFAULT FALSE,
         sl_locked BOOLEAN DEFAULT FALSE,
+        exit_price DOUBLE PRECISION,
         result_pts DOUBLE PRECISION,
-        result_usd DOUBLE PRECISION
+        result_usd DOUBLE PRECISION,
+        mfe_price DOUBLE PRECISION,
+        mae_price DOUBLE PRECISION,
+        mfe_pips DOUBLE PRECISION,
+        mae_pips DOUBLE PRECISION,
+        pips_from_tp1 DOUBLE PRECISION,
+        pips_from_tp2 DOUBLE PRECISION,
+        pips_from_tp3 DOUBLE PRECISION,
+        peak_pips_to_tp1 DOUBLE PRECISION,
+        peak_pips_to_tp2 DOUBLE PRECISION,
+        peak_pips_to_tp3 DOUBLE PRECISION
     )
     """,
     """
@@ -54,7 +71,12 @@ SCHEMA = [
         trade_id TEXT NOT NULL,
         at TIMESTAMPTZ NOT NULL,
         event TEXT NOT NULL,
-        price DOUBLE PRECISION
+        price DOUBLE PRECISION,
+        sl DOUBLE PRECISION,
+        mfe_pips DOUBLE PRECISION,
+        mae_pips DOUBLE PRECISION,
+        pips_from_tp1 DOUBLE PRECISION,
+        note TEXT
     )
     """,
     """
@@ -72,6 +94,7 @@ SCHEMA = [
         sl DOUBLE PRECISION,
         tp1 DOUBLE PRECISION,
         tp2 DOUBLE PRECISION,
+        tp3 DOUBLE PRECISION,
         sl_points DOUBLE PRECISION,
         tp1_points DOUBLE PRECISION,
         tp2_points DOUBLE PRECISION,
@@ -84,13 +107,19 @@ SCHEMA = [
         grade TEXT,
         grade_if_candle TEXT,
         skip_reason TEXT,
+        gold_band TEXT,
+        risk_tier TEXT,
         taken BOOLEAN DEFAULT FALSE,
         outcome TEXT,
         tp1_hit BOOLEAN,
         exit_price DOUBLE PRECISION,
         exit_at TIMESTAMPTZ,
         result_pts DOUBLE PRECISION,
-        minutes_held DOUBLE PRECISION
+        minutes_held DOUBLE PRECISION,
+        mfe_pips DOUBLE PRECISION,
+        mae_pips DOUBLE PRECISION,
+        pips_from_tp1 DOUBLE PRECISION,
+        peak_pips_to_tp1 DOUBLE PRECISION
     )
     """,
     "CREATE INDEX IF NOT EXISTS scans_pending_idx ON scans (source, symbol, outcome)",
@@ -116,6 +145,39 @@ SCHEMA = [
         updated_at TIMESTAMPTZ
     )
     """,
+]
+
+# Add columns on existing DBs (Postgres + SQLite 3.35+).
+MIGRATIONS = [
+    "ALTER TABLE trades ADD COLUMN IF NOT EXISTS tp3 DOUBLE PRECISION",
+    "ALTER TABLE trades ADD COLUMN IF NOT EXISTS tp3_points DOUBLE PRECISION",
+    "ALTER TABLE trades ADD COLUMN IF NOT EXISTS lot DOUBLE PRECISION",
+    "ALTER TABLE trades ADD COLUMN IF NOT EXISTS gold_band TEXT",
+    "ALTER TABLE trades ADD COLUMN IF NOT EXISTS risk_tier TEXT",
+    "ALTER TABLE trades ADD COLUMN IF NOT EXISTS tp2_hit BOOLEAN DEFAULT FALSE",
+    "ALTER TABLE trades ADD COLUMN IF NOT EXISTS exit_price DOUBLE PRECISION",
+    "ALTER TABLE trades ADD COLUMN IF NOT EXISTS mfe_price DOUBLE PRECISION",
+    "ALTER TABLE trades ADD COLUMN IF NOT EXISTS mae_price DOUBLE PRECISION",
+    "ALTER TABLE trades ADD COLUMN IF NOT EXISTS mfe_pips DOUBLE PRECISION",
+    "ALTER TABLE trades ADD COLUMN IF NOT EXISTS mae_pips DOUBLE PRECISION",
+    "ALTER TABLE trades ADD COLUMN IF NOT EXISTS pips_from_tp1 DOUBLE PRECISION",
+    "ALTER TABLE trades ADD COLUMN IF NOT EXISTS pips_from_tp2 DOUBLE PRECISION",
+    "ALTER TABLE trades ADD COLUMN IF NOT EXISTS pips_from_tp3 DOUBLE PRECISION",
+    "ALTER TABLE trades ADD COLUMN IF NOT EXISTS peak_pips_to_tp1 DOUBLE PRECISION",
+    "ALTER TABLE trades ADD COLUMN IF NOT EXISTS peak_pips_to_tp2 DOUBLE PRECISION",
+    "ALTER TABLE trades ADD COLUMN IF NOT EXISTS peak_pips_to_tp3 DOUBLE PRECISION",
+    "ALTER TABLE trade_events ADD COLUMN IF NOT EXISTS sl DOUBLE PRECISION",
+    "ALTER TABLE trade_events ADD COLUMN IF NOT EXISTS mfe_pips DOUBLE PRECISION",
+    "ALTER TABLE trade_events ADD COLUMN IF NOT EXISTS mae_pips DOUBLE PRECISION",
+    "ALTER TABLE trade_events ADD COLUMN IF NOT EXISTS pips_from_tp1 DOUBLE PRECISION",
+    "ALTER TABLE trade_events ADD COLUMN IF NOT EXISTS note TEXT",
+    "ALTER TABLE scans ADD COLUMN IF NOT EXISTS tp3 DOUBLE PRECISION",
+    "ALTER TABLE scans ADD COLUMN IF NOT EXISTS gold_band TEXT",
+    "ALTER TABLE scans ADD COLUMN IF NOT EXISTS risk_tier TEXT",
+    "ALTER TABLE scans ADD COLUMN IF NOT EXISTS mfe_pips DOUBLE PRECISION",
+    "ALTER TABLE scans ADD COLUMN IF NOT EXISTS mae_pips DOUBLE PRECISION",
+    "ALTER TABLE scans ADD COLUMN IF NOT EXISTS pips_from_tp1 DOUBLE PRECISION",
+    "ALTER TABLE scans ADD COLUMN IF NOT EXISTS peak_pips_to_tp1 DOUBLE PRECISION",
 ]
 
 SCAN_COLS = [
@@ -176,6 +238,13 @@ class Journal:
         cur = self.conn.cursor()
         for statement in SCHEMA:
             cur.execute(statement)
+        for statement in MIGRATIONS:
+            try:
+                cur.execute(statement)
+            except Exception as exc:
+                # Older SQLite without IF NOT EXISTS on ADD COLUMN — ignore dupes.
+                if "duplicate column" not in str(exc).lower():
+                    log.debug("migrate skip: %s (%s)", statement[:60], exc)
         log.info("Journal connected: %s", self.describe())
 
     def close(self):
@@ -256,39 +325,77 @@ class Journal:
         self.safe(
             """
             INSERT INTO trades (
-                id, scan_id, opened_at, symbol, side, grade, entry, sl, tp1, tp2,
-                sl_points, tp1_points, tp2_points, agree, rr, reason, outcome
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                id, scan_id, opened_at, symbol, side, grade, entry, sl, tp1, tp2, tp3,
+                sl_points, tp1_points, tp2_points, tp3_points, agree, rr, reason,
+                lot, gold_band, risk_tier, outcome
+            ) VALUES (
+                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+            )
             ON CONFLICT (id) DO NOTHING
             """,
             (
                 sig["id"], sig.get("scan_id"), sig["time"], sig["symbol"], sig["side"],
                 sig.get("grade"), sig["entry"], sig["sl"], sig["tp1"], sig["tp2"],
+                sig.get("tp3"),
                 sig.get("sl_points"), sig.get("tp1_points"), sig.get("tp2_points"),
-                sig.get("agree"), sig.get("rr"), sig.get("reason"), "open",
+                sig.get("tp3_points"),
+                sig.get("agree"), sig.get("rr"), sig.get("reason"),
+                sig.get("lot"), sig.get("gold_band"), sig.get("risk_tier"), "open",
             ),
         )
         return sig["id"]
 
-    def trade_event(self, trade_id, event, price, sl=None):
+    def trade_event(self, trade_id, event, price, sl=None, extras=None):
         if not trade_id:
             return
+        extras = extras or {}
         now = pd.Timestamp.now(tz="UTC")
         self.safe(
-            "INSERT INTO trade_events (id, trade_id, at, event, price) VALUES (%s, %s, %s, %s, %s)",
-            (new_id(), trade_id, now, event, price),
+            """
+            INSERT INTO trade_events (
+                id, trade_id, at, event, price, sl, mfe_pips, mae_pips, pips_from_tp1, note
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                new_id(), trade_id, now, event, price, sl,
+                extras.get("mfe_pips"), extras.get("mae_pips"),
+                extras.get("pips_from_tp1"), extras.get("note"),
+            ),
         )
         if event == "TP1":
             self.safe("UPDATE trades SET tp1_hit=%s WHERE id=%s", (True, trade_id))
-        elif event == "LOCK":
+        elif event == "TP2":
+            self.safe("UPDATE trades SET tp2_hit=%s WHERE id=%s", (True, trade_id))
+        elif event in ("LOCK", "LOCK2"):
             self.safe("UPDATE trades SET sl_locked=%s, sl=%s WHERE id=%s", (True, sl, trade_id))
 
-    def close_trade(self, trade_id, outcome, result_pts, result_usd):
+    def close_trade(self, trade_id, outcome, result_pts, result_usd, extras=None):
         if not trade_id:
             return
+        extras = extras or {}
         self.safe(
-            "UPDATE trades SET closed_at=%s, outcome=%s, result_pts=%s, result_usd=%s WHERE id=%s",
-            (pd.Timestamp.now(tz="UTC"), outcome, result_pts, result_usd, trade_id),
+            """
+            UPDATE trades SET
+                closed_at=%s, outcome=%s, result_pts=%s, result_usd=%s, exit_price=%s,
+                mfe_price=%s, mae_price=%s, mfe_pips=%s, mae_pips=%s,
+                pips_from_tp1=%s, pips_from_tp2=%s, pips_from_tp3=%s,
+                peak_pips_to_tp1=%s, peak_pips_to_tp2=%s, peak_pips_to_tp3=%s,
+                tp1_hit=%s, tp2_hit=%s, sl_locked=%s
+            WHERE id=%s
+            """,
+            (
+                pd.Timestamp.now(tz="UTC"), outcome, result_pts, result_usd,
+                extras.get("exit_price"),
+                extras.get("mfe_price"), extras.get("mae_price"),
+                extras.get("mfe_pips"), extras.get("mae_pips"),
+                extras.get("pips_from_tp1"), extras.get("pips_from_tp2"),
+                extras.get("pips_from_tp3"),
+                extras.get("peak_pips_to_tp1"), extras.get("peak_pips_to_tp2"),
+                extras.get("peak_pips_to_tp3"),
+                extras.get("tp1_hit"), extras.get("tp2_hit"), extras.get("sl_locked"),
+                trade_id,
+            ),
         )
 
     # ---------------------------------------------------------------- scans
