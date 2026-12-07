@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Telegram signal bot for Exness MetaTrader.
+Telegram signal bot for MetaTrader (Exness / XM / any MT5 broker).
 
 Kronos forecasts M5/M1 candles. A judge auto-sends BUY/SELL only on a clean
 setup, with fixed SL points and dynamic TPs. It never places the trade.
@@ -12,6 +12,10 @@ BTC defaults to M1; gold and ETH default to M5. Change anytime with /m1 or /m5.
 
 Weekend: gold is usually closed; crypto CFDs stay open. When the current
 symbol closes, Telegram lists what is still open so you can pick one.
+
+Broker: set BROKER=xm (gold symbol GOLD) or BROKER=exness (XAUUSD). Optional
+MT5_LOGIN / MT5_PASSWORD / MT5_SERVER / MT5_PATH log the terminal into that
+account for live XM/Exness prices. Without MT5, Yahoo is used as fallback.
 """
 import json
 import logging
@@ -52,18 +56,37 @@ CHAT_ID = str(os.getenv("TELEGRAM_CHAT_ID", "")).strip()
 # Optional public/private channel (-100…). Gets the VIP ET card only — no lot advice.
 CHANNEL_ID = str(os.getenv("TELEGRAM_CHANNEL_ID", "")).strip()
 
-# Canonical Exness names. Change here if your broker uses a suffix (XAUUSDm, BTCUSDm).
-SYMBOL_PRESETS = {
-    "gold": os.getenv("SYMBOL_GOLD", "XAUUSD"),
-    "xau": os.getenv("SYMBOL_GOLD", "XAUUSD"),
-    "xauusd": os.getenv("SYMBOL_GOLD", "XAUUSD"),
-    "btc": os.getenv("SYMBOL_BTC", "BTCUSD"),
-    "btcusd": os.getenv("SYMBOL_BTC", "BTCUSD"),
-    "eth": os.getenv("SYMBOL_ETH", "ETHUSD"),
-    "ethusd": os.getenv("SYMBOL_ETH", "ETHUSD"),
+# Broker profile: xm uses GOLD; exness uses XAUUSD. Explicit SYMBOL_* always wins.
+BROKER = os.getenv("BROKER", "exness").strip().lower()
+_BROKER_DEFAULTS = {
+    "xm": {"gold": "GOLD", "btc": "BTCUSD", "eth": "ETHUSD"},
+    "exness": {"gold": "XAUUSD", "btc": "BTCUSD", "eth": "ETHUSD"},
 }
+_bd = _BROKER_DEFAULTS.get(BROKER, _BROKER_DEFAULTS["exness"])
+_gold_sym = os.getenv("SYMBOL_GOLD", _bd["gold"])
+_btc_sym = os.getenv("SYMBOL_BTC", _bd["btc"])
+_eth_sym = os.getenv("SYMBOL_ETH", _bd["eth"])
+SYMBOL_PRESETS = {
+    "gold": _gold_sym,
+    "xau": _gold_sym,
+    "xauusd": _gold_sym,
+    "btc": _btc_sym,
+    "btcusd": _btc_sym,
+    "eth": _eth_sym,
+    "ethusd": _eth_sym,
+}
+# Optional MetaTrader login (needed for XM/Exness when the terminal is not already logged in).
+MT5_PATH = os.getenv("MT5_PATH", "").strip() or None
+MT5_LOGIN = os.getenv("MT5_LOGIN", "").strip() or None
+MT5_PASSWORD = os.getenv("MT5_PASSWORD", "")
+MT5_SERVER = os.getenv("MT5_SERVER", "").strip() or None  # e.g. "XMGlobal-MT5 6"
+# When 1, pull contract size from MT5 into $ / price / lot estimates.
+MT5_SYNC_CONTRACT = os.getenv("MT5_SYNC_CONTRACT", "1").strip() not in (
+    "0", "false", "False", "no",
+)
 YAHOO_MAP = {
     "XAUUSD": "GC=F",
+    "GOLD": "GC=F",
     "BTCUSD": "BTC-USD",
     "ETHUSD": "ETH-USD",
 }
@@ -418,31 +441,159 @@ def switch_timeframe(state, tf_min):
 
 
 # --------------------------------------------------------------------- data
+def _mt5_init_kwargs():
+    """Build mt5.initialize kwargs from env (path + optional XM/Exness login)."""
+    kwargs = {}
+    if MT5_PATH:
+        kwargs["path"] = MT5_PATH
+    if MT5_LOGIN and MT5_PASSWORD and MT5_SERVER:
+        try:
+            kwargs["login"] = int(MT5_LOGIN)
+        except ValueError:
+            log.error("MT5_LOGIN must be the numeric account number.")
+            return None
+        kwargs["password"] = MT5_PASSWORD
+        kwargs["server"] = MT5_SERVER
+    return kwargs
+
+
+def _resolve_mt5_symbol(wanted):
+    """
+    Pick the broker's exact Market Watch name.
+    Tries the configured name, then common XM/Exness aliases (GOLD ↔ XAUUSD).
+    """
+    wanted = (wanted or "").strip()
+    if not wanted:
+        return None
+    candidates = [wanted]
+    upper = wanted.upper()
+    if upper in ("XAUUSD", "XAUUSDM", "GOLD", "GOLDM"):
+        for alt in ("GOLD", "XAUUSD", "XAUUSDm", "GOLDm", "GOLD.", "XAUUSD."):
+            if alt not in candidates:
+                candidates.append(alt)
+    elif "BTC" in upper:
+        for alt in ("BTCUSD", "BTCUSDm", "Bitcoin", "BTCUSD."):
+            if alt not in candidates:
+                candidates.append(alt)
+    elif "ETH" in upper:
+        for alt in ("ETHUSD", "ETHUSDm", "Ethereum", "ETHUSD."):
+            if alt not in candidates:
+                candidates.append(alt)
+
+    for name in candidates:
+        if mt5.symbol_select(name, True):
+            info = mt5.symbol_info(name)
+            if info is not None:
+                return name, info
+    # Last resort: scan Market Watch for a close match.
+    all_syms = mt5.symbols_get()
+    if all_syms:
+        needle = upper.replace(".", "").replace("M", "")
+        for s in all_syms:
+            n = (s.name or "").upper()
+            if needle in n or n in needle or (
+                ("GOLD" in needle or "XAU" in needle) and ("GOLD" in n or "XAU" in n)
+            ):
+                if mt5.symbol_select(s.name, True):
+                    info = mt5.symbol_info(s.name)
+                    if info is not None:
+                        return s.name, info
+    return None
+
+
+def _sync_contract_from_mt5(info):
+    """Use broker contract size for $ P/L when available (XM GOLD = 100)."""
+    global GOLD_USD_PER_PRICE_PER_LOT, USD_PER_PRICE_PER_LOT, LOT_MIN
+    if not MT5_SYNC_CONTRACT or info is None:
+        return
+    try:
+        contract = float(getattr(info, "trade_contract_size", 0) or 0)
+    except (TypeError, ValueError):
+        contract = 0.0
+    if contract <= 0:
+        return
+    if is_gold(info.name):
+        if abs(GOLD_USD_PER_PRICE_PER_LOT - contract) > 1e-9:
+            log.info(
+                "MT5 gold contract %.4g → GOLD_USD_PER_PRICE_PER_LOT (was %.4g)",
+                contract,
+                GOLD_USD_PER_PRICE_PER_LOT,
+            )
+        GOLD_USD_PER_PRICE_PER_LOT = contract
+    else:
+        if abs(USD_PER_PRICE_PER_LOT - contract) > 1e-9:
+            log.info(
+                "MT5 %s contract %.4g → USD_PER_PRICE_PER_LOT (was %.4g)",
+                info.name,
+                contract,
+                USD_PER_PRICE_PER_LOT,
+            )
+        USD_PER_PRICE_PER_LOT = contract
+    try:
+        vol_min = float(getattr(info, "volume_min", 0) or 0)
+        if vol_min > 0:
+            LOT_MIN = max(LOT_MIN, vol_min)
+    except (TypeError, ValueError):
+        pass
+
+
 def ensure_mt5(force_symbol=False):
-    """Connect to MetaTrader and bind the active SYMBOL's point size."""
-    global HAVE_MT5, POINT, DIGITS, _mt5_warned, _bound_symbol
+    """Connect to MetaTrader (XM/Exness/…) and bind the active SYMBOL's point size."""
+    global HAVE_MT5, POINT, DIGITS, _mt5_warned, _bound_symbol, SYMBOL
     if mt5 is None:
         return False
     if HAVE_MT5 and _bound_symbol == SYMBOL and not force_symbol:
         return True
     if not HAVE_MT5:
-        if not mt5.initialize():
+        kwargs = _mt5_init_kwargs()
+        if kwargs is None:
+            return False
+        if not mt5.initialize(**kwargs):
             if not _mt5_warned:
-                log.warning("MT5 is not open (%s). Prices will come from Yahoo.", mt5.last_error())
+                hint = ""
+                if MT5_LOGIN or MT5_SERVER:
+                    hint = " Check MT5_LOGIN / MT5_PASSWORD / MT5_SERVER (XM uses a space, e.g. XMGlobal-MT5 6)."
+                log.warning(
+                    "MT5 is not open/logged in (%s). Prices will come from Yahoo.%s",
+                    mt5.last_error(),
+                    hint,
+                )
                 _mt5_warned = True
             return False
         HAVE_MT5 = True
-    if not mt5.symbol_select(SYMBOL, True):
-        log.error("Symbol %s is not in Market Watch.", SYMBOL)
+        acc = mt5.account_info()
+        if acc:
+            log.info(
+                "MT5 logged in · login=%s server=%s company=%s broker_profile=%s",
+                acc.login,
+                acc.server,
+                getattr(acc, "company", "?"),
+                BROKER,
+            )
+    resolved = _resolve_mt5_symbol(SYMBOL)
+    if not resolved:
+        log.error(
+            "Symbol %s was not found on this MT5 account. "
+            "For XM gold use SYMBOL_GOLD=GOLD (or BROKER=xm).",
+            SYMBOL,
+        )
         return False
-    info = mt5.symbol_info(SYMBOL)
-    if info is None:
-        log.error("Symbol %s was not found. Use the exact Exness name.", SYMBOL)
-        return False
+    name, info = resolved
+    if name != SYMBOL:
+        log.info("MT5 symbol remap %s → %s", SYMBOL, name)
+        SYMBOL = name
     POINT = float(info.point)
     DIGITS = int(info.digits)
+    _sync_contract_from_mt5(info)
     _bound_symbol = SYMBOL
-    log.info("MT5 ready. %s point=%s digits=%s", SYMBOL, POINT, DIGITS)
+    log.info(
+        "MT5 ready [%s]. %s point=%s digits=%s contract=%s",
+        BROKER,
+        SYMBOL,
+        POINT,
+        DIGITS,
+        getattr(info, "trade_contract_size", "?"),
+    )
     return True
 
 
@@ -789,7 +940,11 @@ def switch_symbol(state, alias):
     if not ok:
         POINT = default_point_for(SYMBOL)
         DIGITS = 2
-    source = f"MT5 ({SYMBOL})" if ok else f"Yahoo {yahoo_ticker()} (not Exness prices)"
+    source = (
+        f"MT5/{BROKER} ({SYMBOL})"
+        if ok
+        else f"Yahoo {yahoo_ticker()} (not {BROKER.upper()} live prices)"
+    )
     status, detail = market_status()
     if status == "open":
         hint = "Ready."
@@ -2688,12 +2843,17 @@ def main():
     elif is_btc():
         apply_timeframe(1, state)
     ensure_mt5(force_symbol=True)
-    source = f"MT5 ({SYMBOL})" if HAVE_MT5 else f"Yahoo {yahoo_ticker()} (not Exness prices)"
+    source = (
+        f"MT5/{BROKER} ({SYMBOL})"
+        if HAVE_MT5
+        else f"Yahoo {yahoo_ticker()} (not {BROKER.upper()} live prices)"
+    )
     status, detail = market_status()
     active = state.get("active")
     resumed = f"Resumed open {active['side']} from {fmt(active['entry'])}\n" if active else ""
     send(
-        f"Signal bot started — auto entries ON\n"
+        f"Signal bot started — auto entries ON (signals only, no auto-trade)\n"
+        f"Broker profile: {BROKER.upper()}\n"
         f"Watching: {SYMBOL}\n"
         f"Data: {source}\n"
         f"Chart: M{SIGNAL_TF_MIN}\n"

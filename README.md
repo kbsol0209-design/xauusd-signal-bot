@@ -70,8 +70,9 @@ On each new closed candle:
 
 - Python 3.11 or 3.12 (recommended)
 - A Telegram bot token from [@BotFather](https://t.me/BotFather)
-- **Local (best):** Windows + MetaTrader 5 open on Exness
-- **Railway / cloud:** Yahoo prices only (no MetaTrader). Fine for weekend crypto; gold prices will not match Exness exactly
+- **Local (best):** Windows + MetaTrader 5 logged into **XM** or Exness
+- **XM:** set `BROKER=xm` (gold = `GOLD`) and optionally `MT5_LOGIN` / `MT5_PASSWORD` / `MT5_SERVER` (e.g. `XMGlobal-MT5 6`)
+- **Railway / cloud:** Yahoo prices only (no MetaTrader). Fine for weekend crypto; gold prices will not match XM/Exness exactly
 
 ## Deploy on Railway
 
