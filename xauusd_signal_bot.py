@@ -102,14 +102,22 @@ GUARANTEED_STREAK = int(os.getenv("GUARANTEED_STREAK", "4"))
 # BTC: allow RISKY + SAFE + GUARANTEED (still uses streak / agree gates).
 BTC_ALLOW_RISKY = os.getenv("BTC_ALLOW_RISKY", "1").strip() not in ("0", "false", "False", "no")
 BRAND_NAME = os.getenv("BRAND_NAME", "VIP ET TRADING").strip() or "VIP ET TRADING"
-# Overnight: 75–90% was +avg. On M1 Kronos often prints 100% — allow that when streak is strong.
+# Journal: 75–90% is the edge (+avg / ~70% WR). 90%+ is noise (−avg) — hard-ban it.
 BTC_MIN_AGREE = float(os.getenv("BTC_MIN_AGREE", "0.75"))
 BTC_MAX_AGREE = float(os.getenv("BTC_MAX_AGREE", "0.90"))
-BTC_MIN_STREAK = int(os.getenv("BTC_MIN_STREAK", "3"))  # 3+ → 75%+ OK including 90%+/100%
-BTC_SOFT_STREAK = int(os.getenv("BTC_SOFT_STREAK", "2"))  # streak 2 only inside 75–90% band
+# If 1, agree must stay ≤ BTC_MAX_AGREE even with a strong streak (default ON).
+BTC_BAN_HIGH_AGREE = os.getenv("BTC_BAN_HIGH_AGREE", "1").strip() not in (
+    "0", "false", "False", "no",
+)
+BTC_MIN_STREAK = int(os.getenv("BTC_MIN_STREAK", "3"))  # 3+ inside the agree band
+BTC_SOFT_STREAK = int(os.getenv("BTC_SOFT_STREAK", "2"))  # streak 2 also only inside the band
 BTC_SL_PCT = float(os.getenv("BTC_SL_PCT", "0.01"))  # 1.0% — 1.5% made RR stuck at 1.0 vs M1 targets
 BTC_MIN_MOVE_POINTS = int(os.getenv("BTC_MIN_MOVE_POINTS", "800"))
 BTC_MIN_RR = float(os.getenv("BTC_MIN_RR", "1.0"))
+# BTC M1 horizon is short — don't sit 3× window; timeouts were marking out losers.
+BTC_EXPIRE_MULT = float(os.getenv("BTC_EXPIRE_MULT", "2.0"))
+# Prefer earlier TP1 on BTC so more trades resolve before timeout.
+BTC_TP1_FRAC = float(os.getenv("BTC_TP1_FRAC", "0.35"))
 # Last-candle confirm gate. Stats showed candle-blocked SAFE setups were winners —
 # default OFF so we don't skip those. Set REQUIRE_CANDLE=1 to turn the gate back on.
 REQUIRE_CANDLE = os.getenv("REQUIRE_CANDLE", "0").strip() not in ("0", "false", "False", "no")
@@ -221,9 +229,12 @@ def apply_timeframe(tf_min, state=None):
 
 
 def expire_limit_hours():
-    """Don't sit on a trade forever — about 3× the forecast window, capped by EXPIRE_HOURS."""
+    """Don't sit on a trade forever — ~3× forecast window (BTC uses a tighter mult)."""
     horizon_h = (PRED_LEN * SIGNAL_TF_MIN) / 60.0
-    return min(EXPIRE_HOURS, max(1.0, horizon_h * 3.0))
+    mult = BTC_EXPIRE_MULT if is_btc() else 3.0
+    # BTC M1: floor 0.75h so a dead trade doesn't eat the whole night.
+    floor_h = 0.75 if is_btc() else 1.0
+    return min(EXPIRE_HOURS, max(floor_h, horizon_h * mult))
 
 
 def cancel_active_trade(state, reason):
@@ -862,17 +873,28 @@ def analyze(last_close, pred, last_candle):
         allow_risky = BTC_ALLOW_RISKY
         min_agree = BTC_MIN_AGREE
         min_rr = BTC_MIN_RR
-        # Strong streak (3+): 75%+ OK even at 100%. Soft streak (2): 75–90% band (inclusive).
+        # Hard band: only 75–90%. 90%+/100% prints lose on average in the journal.
         mid_band = BTC_MIN_AGREE <= agree <= BTC_MAX_AGREE
-        strong_ok = streak >= BTC_MIN_STREAK and agree >= BTC_MIN_AGREE
-        soft_ok = streak >= BTC_SOFT_STREAK and streak < BTC_MIN_STREAK and mid_band
+        high_agree = agree > BTC_MAX_AGREE
+        if BTC_BAN_HIGH_AGREE:
+            strong_ok = streak >= BTC_MIN_STREAK and mid_band
+            soft_ok = streak >= BTC_SOFT_STREAK and streak < BTC_MIN_STREAK and mid_band
+        else:
+            # Legacy: strong streak may take 90%+; soft streak stays mid-band.
+            strong_ok = streak >= BTC_MIN_STREAK and agree >= BTC_MIN_AGREE
+            soft_ok = streak >= BTC_SOFT_STREAK and streak < BTC_MIN_STREAK and mid_band
         if not (strong_ok or soft_ok):
             confirmed = candle_confirms(side, last_candle)
-            if streak < BTC_SOFT_STREAK:
+            if BTC_BAN_HIGH_AGREE and high_agree:
+                skip = (
+                    f"BTC agree {agree:.0%} > {BTC_MAX_AGREE:.0%} "
+                    f"(90%+ banned — journal edge is {BTC_MIN_AGREE:.0%}-{BTC_MAX_AGREE:.0%})"
+                )
+            elif streak < BTC_SOFT_STREAK:
                 skip = f"BTC needs {BTC_SOFT_STREAK}+ early candles same way"
             elif agree < BTC_MIN_AGREE:
                 skip = f"BTC agree {agree:.0%} < {BTC_MIN_AGREE:.0%}"
-            elif streak < BTC_MIN_STREAK and agree > BTC_MAX_AGREE:
+            elif not mid_band and not BTC_BAN_HIGH_AGREE and streak < BTC_MIN_STREAK:
                 skip = (
                     f"BTC agree {agree:.0%} needs streak {BTC_MIN_STREAK}+ "
                     f"(soft streak only allows {BTC_MIN_AGREE:.0%}-{BTC_MAX_AGREE:.0%})"
@@ -918,7 +940,10 @@ def analyze(last_close, pred, last_candle):
         # Prefer the tighter early target when it still clears a decent RR.
         if guaranteed_tp2 / sl_pts >= 1.2:
             tp2_pts = guaranteed_tp2
-    tp1_pts = max(tp2_pts * 0.5, MIN_TP1_POINTS, sl_pts * 0.5)
+    # BTC: earlier TP1 (default 35% of TP2) so more locks before timeout; others keep 50%.
+    tp1_frac = BTC_TP1_FRAC if is_btc() else 0.5
+    tp1_floor = (MIN_TP1_POINTS * 0.6) if is_btc() else MIN_TP1_POINTS
+    tp1_pts = max(tp2_pts * tp1_frac, tp1_floor, sl_pts * tp1_frac)
     if tp1_pts > tp2_pts:
         tp1_pts = tp2_pts
     tp3_pts = max(tp2_pts * 1.5, tp2_pts + tp1_pts, MIN_TP2_POINTS * 1.5)
