@@ -72,12 +72,19 @@ SYMBOL = os.getenv("SYMBOL", SYMBOL_PRESETS["gold"]).strip().upper()
 POINT = float(os.getenv("POINT_SIZE", "0.01"))
 DIGITS = int(os.getenv("PRICE_DIGITS", "2"))
 
-SL_POINTS = int(os.getenv("SL_POINTS", "500"))  # gold default (~$5 when point=0.01)
+SL_POINTS = int(os.getenv("SL_POINTS", "500"))  # legacy gold fallback; dynamic SL preferred
 # ETH/BTC: 500 pts was too tight ($5) and got wicked out. Use % of price instead.
 CRYPTO_SL_PCT = float(os.getenv("CRYPTO_SL_PCT", "0.012"))  # 1.2% of entry
 CRYPTO_SL_POINTS_FLOOR = int(os.getenv("CRYPTO_SL_POINTS_FLOOR", "1500"))
 MIN_TP1_POINTS = int(os.getenv("MIN_TP1_POINTS", "500"))
 MIN_TP2_POINTS = int(os.getenv("MIN_TP2_POINTS", "1000"))
+# Max account $ risk on SL (gold/structure stops). TPs scale as R-multiples of that SL.
+MAX_RISK_USD = float(os.getenv("MAX_RISK_USD", "8"))
+GOLD_SL_CUSHION_POINTS = float(os.getenv("GOLD_SL_CUSHION_POINTS", "50"))  # beyond adverse
+GOLD_SL_FLOOR_POINTS = float(os.getenv("GOLD_SL_FLOOR_POINTS", "200"))  # min stop (~20 pips)
+GOLD_TP1_R = float(os.getenv("GOLD_TP1_R", "1.0"))
+GOLD_TP2_R = float(os.getenv("GOLD_TP2_R", "2.0"))
+GOLD_TP3_R = float(os.getenv("GOLD_TP3_R", "3.0"))
 
 # Runtime-switchable chart TF. /m1 /m5 in Telegram, or defaults per symbol (BTC→M1).
 SIGNAL_TF_MIN = int(os.getenv("SIGNAL_TF_MIN", "5"))
@@ -834,15 +841,44 @@ def candle_confirms(side, last_candle):
     return c < o
 
 
-def sl_points_for(entry):
-    """Wider stops on crypto — 500 pts (~$5) was getting wicked out on ETH."""
-    if is_btc():
+def max_sl_points_for_risk(lot=None, symbol=None):
+    """Stop distance in POINT units so loss at `lot` ≤ MAX_RISK_USD."""
+    lot = float(lot if lot is not None else LOT_SIZE)
+    per = usd_per_price_per_lot(symbol) * max(lot, LOT_MIN)
+    if per <= 0:
+        return float(SL_POINTS)
+    max_price_move = MAX_RISK_USD / per  # e.g. $8 / ($1 per $1 @ 0.01) = $8 → 800 pts
+    return max_price_move / POINT
+
+
+def sl_points_for(entry, adverse_pts=0.0, lot=None, symbol=None):
+    """
+    Crypto: % stop. Gold: beyond Kronos adverse (where we think it 'shouldn't' go),
+    capped so account risk ≤ MAX_RISK_USD at the suggested lot — not a fixed 50 pips.
+    """
+    if is_btc(symbol):
         pct_pts = (abs(float(entry)) * BTC_SL_PCT) / POINT
         return int(max(CRYPTO_SL_POINTS_FLOOR, pct_pts, SL_POINTS))
-    if is_crypto():
+    if is_crypto(symbol):
         pct_pts = (abs(float(entry)) * CRYPTO_SL_PCT) / POINT
         return int(max(CRYPTO_SL_POINTS_FLOOR, pct_pts, SL_POINTS))
-    return SL_POINTS
+    # Gold / metals: structure from adverse forecast, capped by $ risk.
+    cap = max_sl_points_for_risk(lot=lot, symbol=symbol)
+    struct = float(adverse_pts or 0.0) * 1.25 + GOLD_SL_CUSHION_POINTS
+    sl = max(struct, GOLD_SL_FLOOR_POINTS)
+    return int(max(1, min(sl, cap)))
+
+
+def gold_tp_points(sl_pts, tp_source):
+    """TPs as R-multiples of SL, stretched if Kronos target is farther."""
+    sl_pts = float(sl_pts)
+    src = float(max(tp_source, sl_pts))
+    tp1 = max(sl_pts * GOLD_TP1_R, min(src * 0.55, sl_pts * 1.5))
+    tp2 = max(sl_pts * GOLD_TP2_R, src)
+    tp3 = max(sl_pts * GOLD_TP3_R, src * 1.5, tp2 + tp1 * 0.5)
+    if tp1 > tp2:
+        tp1 = tp2
+    return float(tp1), float(tp2), float(tp3)
 
 
 def early_streak(closes, last_close, side):
@@ -987,7 +1023,8 @@ def analyze(last_close, pred, last_candle):
 
     agree = with_it / len(closes)
     move = abs(end_pts)
-    sl_pts = sl_points_for(last_close)
+    # Gold SL uses adverse structure + $ risk cap; crypto still % based.
+    sl_pts = sl_points_for(last_close, adverse_pts=adverse_pts, lot=LOT_SIZE)
 
     # BTC: size TPs from the early streak window — the full 8-candle end often overshoots
     # and never gets hit before a reverse. ETH/gold keep the full-horizon targets.
@@ -1065,20 +1102,22 @@ def analyze(last_close, pred, last_candle):
         min_agree = 0.55
         min_rr = 0.8
 
-    tp2_pts = max(tp_source, MIN_TP2_POINTS, sl_pts)
-    # GUARANTEED targets sit on the early window so we take profit before the stall.
-    if streak >= GUARANTEED_STREAK and early_move > 0:
-        guaranteed_tp2 = max(early_move, MIN_TP2_POINTS, sl_pts * 0.9)
-        # Prefer the tighter early target when it still clears a decent RR.
-        if guaranteed_tp2 / sl_pts >= 1.2:
-            tp2_pts = guaranteed_tp2
-    # BTC: earlier TP1 (default 35% of TP2) so more locks before timeout; others keep 50%.
-    tp1_frac = BTC_TP1_FRAC if is_btc() else 0.5
-    tp1_floor = (MIN_TP1_POINTS * 0.6) if is_btc() else MIN_TP1_POINTS
-    tp1_pts = max(tp2_pts * tp1_frac, tp1_floor, sl_pts * tp1_frac)
-    if tp1_pts > tp2_pts:
-        tp1_pts = tp2_pts
-    tp3_pts = max(tp2_pts * 1.5, tp2_pts + tp1_pts, MIN_TP2_POINTS * 1.5)
+    if is_gold():
+        tp1_pts, tp2_pts, tp3_pts = gold_tp_points(sl_pts, tp_source)
+    else:
+        tp2_pts = max(tp_source, MIN_TP2_POINTS, sl_pts)
+        # GUARANTEED targets sit on the early window so we take profit before the stall.
+        if streak >= GUARANTEED_STREAK and early_move > 0:
+            guaranteed_tp2 = max(early_move, MIN_TP2_POINTS, sl_pts * 0.9)
+            if guaranteed_tp2 / sl_pts >= 1.2:
+                tp2_pts = guaranteed_tp2
+        # BTC: earlier TP1 (default 35% of TP2) so more locks before timeout; others keep 50%.
+        tp1_frac = BTC_TP1_FRAC if is_btc() else 0.5
+        tp1_floor = (MIN_TP1_POINTS * 0.6) if is_btc() else MIN_TP1_POINTS
+        tp1_pts = max(tp2_pts * tp1_frac, tp1_floor, sl_pts * tp1_frac)
+        if tp1_pts > tp2_pts:
+            tp1_pts = tp2_pts
+        tp3_pts = max(tp2_pts * 1.5, tp2_pts + tp1_pts, MIN_TP2_POINTS * 1.5)
     rr = tp2_pts / sl_pts if sl_pts else 0
 
     max_adverse = (sl_pts * 2) if is_crypto() else max(move, sl_pts)
@@ -2346,22 +2385,36 @@ def scan(state, allow_entry):
         side = a["side"]
         bid, ask = latest_price()
         entry = ask if side == "BUY" else bid
-        # Recompute SL from live entry (crypto % stop).
-        level_pts = dict(a)
-        level_pts["sl_points"] = sl_points_for(entry)
-        # Keep RR honest vs final stop.
-        if level_pts["tp2_points"] < level_pts["sl_points"]:
-            level_pts["tp2_points"] = level_pts["sl_points"]
-            level_pts["tp1_points"] = max(level_pts["tp1_points"], level_pts["sl_points"] * 0.5)
-        level_pts["tp3_points"] = max(
-            float(level_pts.get("tp3_points") or 0),
-            level_pts["tp2_points"] * 1.5,
-            level_pts["tp2_points"] + level_pts["tp1_points"],
-        )
+        # Recompute SL/TP from live entry + lot so $ risk ≤ MAX_RISK_USD.
         now = pd.Timestamp.now(tz="UTC")
         grade = a["grade"]
         risk_tier = a.get("risk_tier") or "normal"
         lot = suggested_lot(grade, risk_tier)
+        level_pts = dict(a)
+        level_pts["sl_points"] = sl_points_for(
+            entry,
+            adverse_pts=a.get("adverse_pts") or 0.0,
+            lot=lot,
+            symbol=SYMBOL,
+        )
+        if is_gold():
+            tp_src = max(
+                abs(float(a.get("move") or 0)),
+                abs(float(a.get("end_pts") or 0)),
+                float(level_pts.get("tp2_points") or 0),
+                float(level_pts["sl_points"]),
+            )
+            tp1, tp2, tp3 = gold_tp_points(level_pts["sl_points"], tp_src)
+            level_pts["tp1_points"], level_pts["tp2_points"], level_pts["tp3_points"] = tp1, tp2, tp3
+        else:
+            if level_pts["tp2_points"] < level_pts["sl_points"]:
+                level_pts["tp2_points"] = level_pts["sl_points"]
+                level_pts["tp1_points"] = max(level_pts["tp1_points"], level_pts["sl_points"] * 0.5)
+            level_pts["tp3_points"] = max(
+                float(level_pts.get("tp3_points") or 0),
+                level_pts["tp2_points"] * 1.5,
+                level_pts["tp2_points"] + level_pts["tp1_points"],
+            )
         sig = {
             "side": side,
             "entry": entry,
