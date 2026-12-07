@@ -168,10 +168,12 @@ GOLD_USD_PER_PRICE_PER_LOT = float(os.getenv("GOLD_USD_PER_PRICE_PER_LOT", "100"
 GOLD_PIP_SIZE = float(os.getenv("GOLD_PIP_SIZE", "0.1"))
 # Spot gold feed (Exness-like). Yahoo GC=F is futures and can sit ~$20–40 above spot.
 GOLD_SPOT_URL = os.getenv("GOLD_SPOT_URL", "https://api.gold-api.com/price/XAU").strip()
-GOLD_BASIS_CACHE_SECONDS = float(os.getenv("GOLD_BASIS_CACHE_SECONDS", "30"))
+GOLD_BASIS_CACHE_SECONDS = float(os.getenv("GOLD_BASIS_CACHE_SECONDS", "5"))
 _gold_spot_cache = {"price": None, "ts": 0.0}
 
-POLL_SECONDS = int(os.getenv("POLL_SECONDS", "15"))
+POLL_SECONDS = int(os.getenv("POLL_SECONDS", "10"))  # idle / scanning
+# Open trade: poll live ticks fast so TP/SL fire the moment price tags them.
+WATCH_POLL_SECONDS = int(os.getenv("WATCH_POLL_SECONDS", "3"))
 EXPIRE_HOURS = float(os.getenv("EXPIRE_HOURS", "4"))  # hard cap; live expire uses forecast horizon too
 STALE_TICK_SECONDS = int(os.getenv("STALE_TICK_SECONDS", "180"))
 STATE_FILE = os.getenv("STATE_FILE", os.path.join(BOT_DIR, "state.json"))
@@ -1243,69 +1245,128 @@ def lock_sl_price(t, anchor_price):
     return anchor + margin
 
 
+def _apply_bar(t, hi, lo, ct, events, lock_time):
+    """One OHLC bar (or live tick hi/lo) against open trade. Mutates t, appends events."""
+    buy = t["side"] == "BUY"
+    tp3 = float(t["tp3"]) if t.get("tp3") is not None else float(t["tp2"])
+    tp1_hit = hi >= t["tp1"] if buy else lo <= t["tp1"]
+    tp2_hit = hi >= t["tp2"] if buy else lo <= t["tp2"]
+    tp3_hit = hi >= tp3 if buy else lo <= tp3
+    sl_hit = lo <= t["sl"] if buy else hi >= t["sl"]
+    if lock_time is not None and ct <= lock_time:
+        sl_hit = False
+
+    if (tp1_hit or tp2_hit or tp3_hit) and not t.get("tp1_hit"):
+        t["tp1_hit"] = True
+        events.append("TP1")
+        if MOVE_SL_TO_TP1_AFTER_TP1 and not t.get("sl_locked"):
+            # Internal trail only — never tell users to move SL.
+            t["sl"] = lock_sl_price(t, t["tp1"])
+            t["sl_locked"] = True
+            t["lock_time"] = ct.isoformat()
+            lock_time = ct
+            sl_hit = False
+
+    if (tp2_hit or tp3_hit) and not t.get("tp2_hit"):
+        t["tp2_hit"] = True
+        events.append("TP2")
+        if MOVE_SL_TO_TP1_AFTER_TP1:
+            t["sl"] = lock_sl_price(t, t["tp2"])
+            t["sl_locked"] = True
+            t["lock_time"] = ct.isoformat()
+            lock_time = ct
+            sl_hit = False
+
+    if tp3_hit:
+        events.append("TP3")
+        t.update(status="closed", exit_reason="TP3", exit=tp3, exit_time=ct.isoformat())
+        return lock_time, True
+
+    if sl_hit:
+        # Trailed stop after TP → book full TP win (ignore buffer). First SL → real loss.
+        if t.get("tp2_hit"):
+            events.append("TP2_LOCK")
+            t.update(
+                status="closed",
+                exit_reason="TP2_LOCK",
+                exit=float(t["tp2"]),
+                exit_time=ct.isoformat(),
+            )
+        elif t.get("tp1_hit"):
+            events.append("TP1_LOCK")
+            t.update(
+                status="closed",
+                exit_reason="TP1_LOCK",
+                exit=float(t["tp1"]),
+                exit_time=ct.isoformat(),
+            )
+        else:
+            events.append("SL")
+            t.update(
+                status="closed",
+                exit_reason="SL",
+                exit=float(t["sl"]),
+                exit_time=ct.isoformat(),
+            )
+        return lock_time, True
+    return lock_time, False
+
+
 def advance_trade(t, candles):
     """
     Walk candles from t["start"] and update the trade dict in place.
-    Events: TP1, LOCK (SL near TP1), TP2, LOCK2 (SL near TP2), TP3, SL.
-    Monitors until SL or TP3. Safe to call repeatedly on overlapping windows.
+    Events: TP1, TP2, TP3, TP1_LOCK, TP2_LOCK, SL.
+    Internal SL trail after TP is silent (no LOCK spam / no "move SL" texts).
     """
-    buy = t["side"] == "BUY"
     start = to_ts(t["start"])
     lock_time = to_ts(t["lock_time"]) if t.get("lock_time") else None
-    tp3 = float(t["tp3"]) if t.get("tp3") is not None else float(t["tp2"])
     events = []
     for _, candle in candles[candles["time"] >= start].iterrows():
         ct = to_ts(candle["time"])
         hi, lo = float(candle["high"]), float(candle["low"])
-        tp1_hit = hi >= t["tp1"] if buy else lo <= t["tp1"]
-        tp2_hit = hi >= t["tp2"] if buy else lo <= t["tp2"]
-        tp3_hit = hi >= tp3 if buy else lo <= tp3
-        sl_hit = lo <= t["sl"] if buy else hi >= t["sl"]
-        if lock_time is not None and ct <= lock_time:
-            sl_hit = False
-
-        if (tp1_hit or tp2_hit or tp3_hit) and not t.get("tp1_hit"):
-            t["tp1_hit"] = True
-            events.append("TP1")
-            if MOVE_SL_TO_TP1_AFTER_TP1 and not t.get("sl_locked"):
-                t["sl"] = lock_sl_price(t, t["tp1"])
-                t["sl_locked"] = True
-                t["lock_time"] = ct.isoformat()
-                lock_time = ct
-                sl_hit = False
-                events.append("LOCK")
-
-        if (tp2_hit or tp3_hit) and not t.get("tp2_hit"):
-            t["tp2_hit"] = True
-            events.append("TP2")
-            if MOVE_SL_TO_TP1_AFTER_TP1:
-                t["sl"] = lock_sl_price(t, t["tp2"])
-                t["sl_locked"] = True
-                t["lock_time"] = ct.isoformat()
-                lock_time = ct
-                sl_hit = False
-                events.append("LOCK2")
-
-        if tp3_hit:
-            events.append("TP3")
-            t.update(status="closed", exit_reason="TP3", exit=tp3, exit_time=ct.isoformat())
+        lock_time, done = _apply_bar(t, hi, lo, ct, events, lock_time)
+        if done:
             break
-        if sl_hit:
-            events.append("SL")
-            t.update(status="closed", exit_reason="SL", exit=float(t["sl"]), exit_time=ct.isoformat())
-            break
+    return events
+
+
+def advance_on_tick(t, bid, ask):
+    """Instant TP/SL check on live quote — does not wait for the next M1 close."""
+    if t.get("status") == "closed":
+        return []
+    hi, lo = max(float(bid), float(ask)), min(float(bid), float(ask))
+    ct = pd.Timestamp.now(tz="UTC")
+    lock_time = to_ts(t["lock_time"]) if t.get("lock_time") else None
+    events = []
+    _apply_bar(t, hi, lo, ct, events, lock_time)
     return events
 
 
 def outcome_of(t):
     """TP3, TP2_LOCK, TP1_LOCK, or SL."""
-    if t.get("exit_reason") == "TP3":
-        return "TP3"
-    if t.get("exit_reason") == "TP2":
-        return "TP2"
+    reason = t.get("exit_reason")
+    if reason in ("TP3", "TP2", "TP2_LOCK", "TP1_LOCK", "SL"):
+        return reason
     if t.get("tp2_hit") and t.get("sl_locked"):
         return "TP2_LOCK"
     return "TP1_LOCK" if t.get("sl_locked") else "SL"
+
+
+def event_report_price(sig, event):
+    """Price used in alerts — lock exits book the TP level (full win, no buffer)."""
+    if event == "TP1":
+        return float(sig["tp1"])
+    if event == "TP2":
+        return float(sig["tp2"])
+    if event == "TP3":
+        return float(sig.get("tp3", sig["tp2"]))
+    if event == "TP1_LOCK":
+        return float(sig["tp1"])
+    if event == "TP2_LOCK":
+        return float(sig["tp2"])
+    if event == "SL":
+        return float(sig.get("exit", sig["sl"]))
+    return float(sig.get("exit", sig["sl"]))
 
 
 def points_between(side, entry, exit_price):
@@ -1516,14 +1577,16 @@ def send_signal_alert(sig):
 
 
 def send_event_alert(sig, event, price):
-    # TP: short hype alone, then details. SL: dramatic loss line, then details.
-    if event in ("TP1", "TP2", "TP3"):
+    # Silent internal trail — never announce LOCK / "move your SL".
+    if event in ("LOCK", "LOCK2"):
+        return
+    # TP / lock-win: short hype, then details. First SL: dramatic L, then details.
+    if event in ("TP1", "TP2", "TP3", "TP1_LOCK", "TP2_LOCK"):
         hype = _tp_hype_short(event)
         send_to(CHAT_ID, hype)
         if CHANNEL_ID:
             send_to(CHANNEL_ID, hype)
-    elif event == "SL" and not (sig.get("sl_locked") or sig.get("tp1_hit")):
-        # First/full SL closes the signal — dramatic L for the channel.
+    elif event == "SL":
         sad = _sl_sad_short()
         send_to(CHAT_ID, sad)
         if CHANNEL_ID:
@@ -1647,7 +1710,7 @@ def owner_signal_message(sig):
         f"  +{tp2_pips:.0f} pips · {money(tp2_usd)}\n"
         f"- TP3: {fmt(tp3)}\n"
         f"  +{tp3_pips:.0f} pips · {money(tp3_usd)}\n\n"
-        f"Plan: TP1/TP2 trail stop · hold to TP3 or first SL ends it."
+        f"Plan: hold to TP3 or SL. Bot monitors live."
     )
 
 
@@ -1723,73 +1786,63 @@ def owner_event_message(sig, event, price):
         return (
             f"✅ TP1 HIT\n"
             f"{head}\n"
-            f"Price: {fmt(price)}\n"
             f"+{pips:.0f} pips\n"
-            f"{money(gained)} @ {lot:.2f} lot\n"
-            f"Next: trail stop · watch TP2 / TP3"
+            f"We won {money(gained)}\n"
+            f"Still running → TP2 / TP3"
         )
-    if event == "LOCK":
+    if event in ("TP1_LOCK",):
         return (
-            f"🛑 Stop trailed\n"
+            f"✅ TP1 BANKED — CLOSED\n"
             f"{head}\n"
-            f"New SL: {fmt(price)}\n"
-            f"{pips:+.0f} pips locked\n"
-            f"{money(gained)} @ {lot:.2f} lot\n"
-            f"Action: move stop to {fmt(price)} in MT5"
+            f"+{pips:.0f} pips\n"
+            f"We won {money(gained)}\n"
+            f"Signal done"
         )
     if event == "TP2":
         return (
             f"✅ TP2 HIT\n"
             f"{head}\n"
-            f"Price: {fmt(price)}\n"
             f"+{pips:.0f} pips\n"
-            f"{money(gained)} @ {lot:.2f} lot\n"
-            f"Next: trail stop · watch TP3"
+            f"We won {money(gained)}\n"
+            f"Still running → TP3"
         )
-    if event == "LOCK2":
+    if event in ("TP2_LOCK",):
         return (
-            f"🛑 Stop trailed\n"
+            f"✅ TP2 BANKED — CLOSED\n"
             f"{head}\n"
-            f"New SL: {fmt(price)}\n"
-            f"{pips:+.0f} pips locked\n"
-            f"{money(gained)} @ {lot:.2f} lot\n"
-            f"Action: move stop to {fmt(price)} in MT5"
+            f"+{pips:.0f} pips\n"
+            f"We won {money(gained)}\n"
+            f"Signal done"
         )
     if event == "TP3":
         return (
             f"✅ TP3 CLOSED\n"
             f"{head}\n"
-            f"Price: {fmt(price)}\n"
             f"+{pips:.0f} pips\n"
-            f"{money(gained)} @ {lot:.2f} lot\n"
+            f"We won {money(gained)}\n"
             f"Winner — signal done"
         )
     if event == "SL":
-        full = not (sig.get("sl_locked") or sig.get("tp1_hit"))
-        title = "🛑 FIRST SL — SIGNAL CLOSED" if full else "🛑 SL HIT (trailed / lock)"
         return (
-            f"{title}\n"
+            f"🛑 SL — SIGNAL CLOSED\n"
             f"{head}\n"
-            f"Price: {fmt(price)}\n"
             f"{pips:+.0f} pips\n"
-            f"{money(gained)} @ {lot:.2f} lot\n"
+            f"Result {money(gained)}\n"
             f"Status: closed"
         )
     if event == "EXPIRED":
         return (
             f"⏱ TIMED OUT\n"
             f"{head}\n"
-            f"Price: {fmt(price)}\n"
             f"{pips:+.0f} pips\n"
-            f"{money(gained)} @ {lot:.2f} lot\n"
+            f"Result {money(gained)}\n"
             f"Status: expired — TP3 / SL never hit"
         )
     return (
         f"📊 {event}\n"
         f"{head}\n"
-        f"Price: {fmt(price)}\n"
         f"{pips:+.0f} pips\n"
-        f"{money(gained)} @ {lot:.2f} lot"
+        f"{money(gained)}"
     )
 
 
@@ -1801,55 +1854,52 @@ def channel_event_message(sig, event, price):
     if event == "TP1":
         return (
             f"{head}\n\n"
-            f"✅ <b>TP1 HIT</b> @ {fmt(price)}\n"
+            f"✅ <b>TP1 HIT</b>\n"
             f"+{pips:.0f} pips\n\n"
-            f"🛑 Stop trailed · still running to TP2 / TP3\n"
+            f"Still running → TP2 / TP3\n"
             f"━━━━━━━━━━━━━━━━\n"
             f"<b>{BRAND_NAME}</b>"
         )
-    if event == "LOCK":
+    if event == "TP1_LOCK":
         return (
             f"{head}\n\n"
-            f"🛑 Stop @ {fmt(price)}\n"
-            f"{pips:+.0f} pips locked\n\n"
-            f"Watching TP2 / TP3\n"
+            f"✅ <b>TP1 CLOSED</b>\n"
+            f"+{pips:.0f} pips\n\n"
+            f"Trade closed\n"
             f"━━━━━━━━━━━━━━━━\n"
             f"<b>{BRAND_NAME}</b>"
         )
     if event == "TP2":
         return (
             f"{head}\n\n"
-            f"✅ <b>TP2 HIT</b> @ {fmt(price)}\n"
+            f"✅ <b>TP2 HIT</b>\n"
             f"+{pips:.0f} pips\n\n"
-            f"🛑 Stop trailed · final target left\n"
+            f"Still running → TP3\n"
             f"━━━━━━━━━━━━━━━━\n"
             f"<b>{BRAND_NAME}</b>"
         )
-    if event == "LOCK2":
+    if event == "TP2_LOCK":
         return (
             f"{head}\n\n"
-            f"🛑 Stop @ {fmt(price)}\n"
-            f"{pips:+.0f} pips locked\n\n"
-            f"Watching TP3\n"
+            f"✅ <b>TP2 CLOSED</b>\n"
+            f"+{pips:.0f} pips\n\n"
+            f"Trade closed\n"
             f"━━━━━━━━━━━━━━━━\n"
             f"<b>{BRAND_NAME}</b>"
         )
     if event == "TP3":
         return (
             f"{head}\n\n"
-            f"🎯🔥 <b>TP3 HIT</b> @ {fmt(price)}\n"
+            f"🎯🔥 <b>TP3 HIT</b>\n"
             f"+{pips:.0f} pips\n\n"
             f"✅ Trade closed\n"
             f"━━━━━━━━━━━━━━━━\n"
             f"<b>{BRAND_NAME}</b>"
         )
     if event == "SL":
-        full = not (sig.get("sl_locked") or sig.get("tp1_hit"))
-        title = "FIRST STOP LOSS — SIGNAL CLOSED" if full else "STOP HIT (lock)"
         return (
             f"{head}\n\n"
-            f"🚨🛑 <b>{title}</b>\n"
-            f"@ {fmt(price)}\n"
+            f"🚨🛑 <b>STOP LOSS — SIGNAL CLOSED</b>\n"
             f"{pips:+.0f} pips\n\n"
             f"Trade closed\n"
             f"━━━━━━━━━━━━━━━━\n"
@@ -1859,7 +1909,6 @@ def channel_event_message(sig, event, price):
         return (
             f"{head}\n\n"
             f"⏱ Timed out — no TP3 / SL in time\n"
-            f"Mark @ {fmt(price)}\n"
             f"{pips:+.0f} pips\n\n"
             f"Signal closed\n"
             f"━━━━━━━━━━━━━━━━\n"
@@ -1867,7 +1916,7 @@ def channel_event_message(sig, event, price):
         )
     return (
         f"{head}\n\n"
-        f"📊 {event} @ {fmt(price)}\n"
+        f"📊 {event}\n"
         f"{pips:+.0f} pips\n"
         f"━━━━━━━━━━━━━━━━\n"
         f"<b>{BRAND_NAME}</b>"
@@ -2011,23 +2060,35 @@ def step(state):
             "start", (pd.Timestamp(sig["time"]).floor("min") + pd.Timedelta(minutes=1)).isoformat()
         )
         try:
-            # Always watch on M1 so TP/SL can fire between signal-TF candles.
-            m1 = get_candles(1, 400)
-            events = advance_trade(sig, m1)
+            events = []
+            # 1) Live tick first — fire the moment price tags TP/SL (no wait for M1 close).
+            try:
+                bid, ask = latest_price()
+                events = advance_on_tick(sig, bid, ask)
+                last_px = (float(bid) + float(ask)) / 2.0
+            except Exception as tick_exc:
+                log.debug("live tick watch failed: %s", tick_exc)
+                bid = ask = last_px = None
+
+            # 2) Also walk M1 candles (fills gaps if a poll was missed).
+            if sig.get("status") != "closed":
+                try:
+                    m1 = get_candles(1, 120)
+                    more = advance_trade(sig, m1)
+                    for ev in more:
+                        if ev not in events:
+                            events.append(ev)
+                    if last_px is None and len(m1):
+                        last_px = float(m1["close"].iloc[-1])
+                except Exception as m1_exc:
+                    log.debug("M1 watch failed: %s", m1_exc)
+
             if events:
                 for event in events:
-                    price = {
-                        "TP1": sig["tp1"],
-                        "LOCK": sig["sl"],
-                        "TP2": sig["tp2"],
-                        "LOCK2": sig["sl"],
-                        "TP3": sig.get("tp3", sig["tp2"]),
-                    }.get(event, sig["sl"])
+                    price = event_report_price(sig, event)
                     send_event_alert(sig, event, price)
                     JOURNAL.trade_event(sig.get("id"), event, price, sl=sig["sl"])
-            else:
-                last = m1.iloc[-1]
-                last_px = float(last["close"])
+            elif last_px is not None:
                 to_tp1 = abs(sig["tp1"] - last_px) / POINT
                 to_sl = abs(sig["sl"] - last_px) / POINT
                 log.info(
@@ -2062,13 +2123,14 @@ def step(state):
                 points_between(sig["side"], sig["entry"], sig["exit"]),
                 pnl_usd(sig["entry"], sig["exit"], sig["side"], lot_of(sig), sig.get("symbol") or SYMBOL),
             )
-            mins = 5 if outcome in ("TP2", "TP3") else COOLDOWN_MINUTES
+            mins = 5 if outcome in ("TP2", "TP3", "TP2_LOCK", "TP1_LOCK") else COOLDOWN_MINUTES
             state["cooldown_until"] = (
                 pd.Timestamp.now(tz="UTC") + pd.Timedelta(minutes=mins)
             ).isoformat()
             state["active"] = None
             maybe_tune_from_journal()
         save_state(state)
+        return  # open-trade loop: skip heavy Kronos scan this tick
 
     if not market_open:
         maybe_heartbeat(state, "Market closed for this symbol — not scanning entries.")
@@ -2223,7 +2285,9 @@ def main():
             step(state)
         except Exception as exc:
             log.exception("step failed: %s", exc)
-        time.sleep(POLL_SECONDS)
+        # Faster loop while a signal is live so TP/SL alerts are near-instant.
+        sleep_s = WATCH_POLL_SECONDS if state.get("active") else POLL_SECONDS
+        time.sleep(sleep_s)
 
 
 if __name__ == "__main__":
