@@ -157,6 +157,10 @@ NOTIFY_SKIPS = False
 HEARTBEAT_MINUTES = float(os.getenv("HEARTBEAT_MINUTES", "0"))  # 0 = no "still online" spam
 # After an SL, wait before the next entry (stops chase/revenge signals).
 COOLDOWN_MINUTES = float(os.getenv("COOLDOWN_MINUTES", "15"))
+# Replace open trade only with a stronger OPPOSITE setup (not every contrary signal).
+ALLOW_REVERSE = os.getenv("ALLOW_REVERSE", "1").strip() not in ("0", "false", "False", "no")
+REVERSE_MIN_AGREE_EDGE = float(os.getenv("REVERSE_MIN_AGREE_EDGE", "0.10"))
+GRADE_RANK = {"RISKY": 1, "SAFE": 2, "GUARANTEED": 3}
 # After TP1, move stop UP to TP1 (lock that profit) so the trade can continue to TP2.
 MOVE_SL_TO_TP1_AFTER_TP1 = os.getenv("MOVE_SL_TO_TP1_AFTER_TP1", "1").strip() not in (
     "0", "false", "False", "no",
@@ -275,7 +279,10 @@ def choice_menu():
         "/eth   — ETHUSD (M5 by default, usually 24/7)\n"
         f"/m1 /m5 — chart timeframe (now M{SIGNAL_TF_MIN})\n"
         "/status — current symbol + market + TF\n"
-        "/stats — win rates (sent + skipped setups)\n"
+        "/stats — win rates (sent + skipped + open live)\n"
+        "/agree — agree-band performance (shadow)\n"
+        "/nearmiss — SL near-misses (how close to TP)\n"
+        "/trades — last sent trades\n"
         "/backtest — last backtest result\n"
         "/help"
     )
@@ -312,12 +319,12 @@ def expire_limit_hours():
     return min(EXPIRE_HOURS, max(floor_h, horizon_h * mult))
 
 
-def cancel_active_trade(state, reason):
-    """Stop monitoring an open signal (symbol/TF switch). Tell Telegram + journal."""
+def cancel_active_trade(state, reason, outcome="CANCELLED", notify_channel=False):
+    """Stop monitoring an open signal (symbol/TF switch / reverse). Tell Telegram + journal."""
     sig = state.get("active")
     if not sig or sig.get("status") == "closed":
         state["active"] = None
-        return
+        return None
     sym = (sig.get("symbol") or SYMBOL).upper()
     try:
         if sym == SYMBOL:
@@ -327,21 +334,65 @@ def cancel_active_trade(state, reason):
             mark = float(get_candles(1, 5, symbol=sym)["close"].iloc[-1])
     except Exception:
         mark = float(sig["entry"])
-    send(
-        f"Stopped watching {sig['side']} {sym} ({reason})\n"
-        f"Entry {fmt(sig['entry'])} → now {fmt(mark)} "
-        f"(~{money(pnl_usd(sig['entry'], mark, sig['side'], lot_of(sig), sym))} if closed here).\n"
+    gained = pnl_usd(sig["entry"], mark, sig["side"], lot_of(sig), sym)
+    pips = pips_between(sig["side"], sig["entry"], mark, sym)
+    owner_msg = (
+        f"Stopped watching {sig['side']} {pretty_symbol(sym)} ({reason})\n"
+        f"Entry {fmt(sig['entry'])} → now {fmt(mark)}\n"
+        f"{pips:+.0f} pips · {money(gained)}\n"
         f"No more TP/SL alerts for that signal."
     )
-    JOURNAL.trade_event(sig.get("id"), "CANCELLED", mark)
+    send(owner_msg)
+    if notify_channel and CHANNEL_ID:
+        send_to(
+            CHANNEL_ID,
+            (
+                f"🔰 <b>{BRAND_NAME}</b>\n\n"
+                f"⚠️ Close the open <b>{sig['side']}</b> {pretty_symbol(sym)}\n"
+                f"Replaced — {reason}\n"
+                f"{pips:+.0f} pips at replace · {money(gained)}\n"
+                f"━━━━━━━━━━━━━━━━\n"
+                f"<b>{BRAND_NAME}</b>"
+            ),
+            parse_mode="HTML",
+        )
+    snap = excursion_snapshot(sig, mark)
+    JOURNAL.trade_event(sig.get("id"), outcome, mark, sl=sig.get("sl"), extras={**snap, "note": reason})
     JOURNAL.close_trade(
         sig.get("id"),
-        "CANCELLED",
+        outcome,
         points_between(sig["side"], sig["entry"], mark),
-        pnl_usd(sig["entry"], mark, sig["side"], lot_of(sig), sym),
+        gained,
+        extras=snap,
     )
+    closed = dict(sig)
     state["active"] = None
     log.info("Cancelled active %s %s (%s)", sig["side"], sym, reason)
+    return closed
+
+
+def should_reverse(active, analysis):
+    """
+    Flip only for a clearly stronger OPPOSITE setup.
+    Same-direction adds are never stacked. No flip after TP2.
+    """
+    if not ALLOW_REVERSE or not active or not analysis or not analysis.get("grade"):
+        return False
+    if analysis["side"] == active.get("side"):
+        return False
+    if active.get("tp2_hit"):
+        return False
+    new_g = GRADE_RANK.get(analysis["grade"], 0)
+    old_g = GRADE_RANK.get(active.get("grade"), 0)
+    new_agree = float(analysis.get("agree") or 0)
+    old_agree = float(active.get("agree") or 0)
+    if new_g > old_g:
+        return True
+    if new_g == old_g and new_agree >= old_agree + REVERSE_MIN_AGREE_EDGE:
+        return True
+    if is_gold() and analysis.get("gold_band") == "core" and active.get("gold_band") != "core":
+        return True
+    return False
 
 
 def switch_timeframe(state, tf_min):
@@ -1655,6 +1706,118 @@ def stats_text(days=14, state=None):
     )
 
 
+def agree_report_text(days=14):
+    since = pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=days)
+    scans = JOURNAL.fetch_df(
+        "SELECT agree, result_pts, outcome FROM scans "
+        "WHERE source='live' AND symbol=%s AND start_at >= %s "
+        "AND outcome IS NOT NULL AND outcome <> 'UNRESOLVED'",
+        (SYMBOL, since),
+    )
+    if scans is None or scans.empty:
+        return f"{SYMBOL} agree bands — no resolved scans yet ({JOURNAL.describe()})."
+    scans = scans.copy()
+    scans["result_pts"] = scans["result_pts"].astype(float)
+    # Display pips for gold
+    if is_gold():
+        scans["pips"] = scans["result_pts"] / 10.0
+    else:
+        scans["pips"] = scans["result_pts"]
+    bins = [0, 0.6, 0.75, 0.9, 1.01]
+    labels = ["<60%", "60-75%", "75-90%", "90%+"]
+    scans["band"] = pd.cut(scans["agree"].astype(float), bins=bins, labels=labels, right=False)
+    lines = [
+        f"{SYMBOL} — agree bands · last {days}d ({JOURNAL.describe()})",
+        "Shadow outcomes (sent + skipped). Not all were Telegram signals.",
+        "",
+    ]
+    for label in labels:
+        part = scans[scans["band"] == label]
+        if part.empty:
+            continue
+        wr = 100.0 * (part["pips"] > 0).mean()
+        lines.append(
+            f"{label}: {len(part)} | win {wr:.0f}% | avg {part['pips'].mean():+.0f} pips"
+        )
+    lines.append("")
+    lines.append("Tip: use this to tune which bands we push vs size-down.")
+    return "\n".join(lines)
+
+
+def nearmiss_report_text(limit=15):
+    rows = JOURNAL.safe(
+        """
+        SELECT opened_at, side, grade, outcome, entry, exit_price,
+               mfe_pips, mae_pips, peak_pips_to_tp1, pips_from_tp1, result_usd, result_pts
+        FROM trades
+        WHERE symbol=%s AND outcome IN ('SL','EXPIRED','CANCELLED','REVERSED')
+        ORDER BY opened_at DESC
+        LIMIT %s
+        """,
+        (SYMBOL, limit),
+        fetch=True,
+    )
+    if not rows:
+        return f"{SYMBOL} near-misses — no SL/expired rows yet ({JOURNAL.describe()})."
+    lines = [
+        f"{SYMBOL} — SL / near-misses ({JOURNAL.describe()})",
+        "How close we got to TP1 before dying.",
+        "",
+    ]
+    for r in rows:
+        peak = r.get("peak_pips_to_tp1")
+        short = r.get("pips_from_tp1")
+        mfe = r.get("mfe_pips")
+        mae = r.get("mae_pips")
+        usd = r.get("result_usd")
+        when = str(r.get("opened_at") or "")[:16]
+        peak_s = f"{float(peak):.0f}" if peak is not None else "?"
+        short_s = f"{float(short):.0f}" if short is not None else "?"
+        mfe_s = f"{float(mfe):.0f}" if mfe is not None else "?"
+        mae_s = f"{float(mae):.0f}" if mae is not None else "?"
+        usd_s = money(float(usd)) if usd is not None else "—"
+        lines.append(
+            f"{when} {r.get('side')} {r.get('grade') or '—'} → {r.get('outcome')}\n"
+            f"  peak {peak_s} pips from TP1 · closed {short_s} short · "
+            f"MFE {mfe_s} / MAE {mae_s} · {usd_s}"
+        )
+    return "\n".join(lines)
+
+
+def trades_report_text(limit=12):
+    rows = JOURNAL.safe(
+        """
+        SELECT opened_at, side, grade, outcome, result_pts, result_usd,
+               mfe_pips, peak_pips_to_tp1, agree, lot
+        FROM trades
+        WHERE symbol=%s AND outcome IS NOT NULL AND outcome <> 'open'
+        ORDER BY opened_at DESC
+        LIMIT %s
+        """,
+        (SYMBOL, limit),
+        fetch=True,
+    )
+    if not rows:
+        return f"{SYMBOL} trades — none closed yet ({JOURNAL.describe()})."
+    lines = [f"{SYMBOL} — last {len(rows)} sent trades ({JOURNAL.describe()})", ""]
+    for r in rows:
+        pts = r.get("result_pts")
+        if pts is not None and is_gold():
+            pips = float(pts) / 10.0
+        else:
+            pips = float(pts) if pts is not None else 0.0
+        usd = r.get("result_usd")
+        usd_s = money(float(usd)) if usd is not None else "—"
+        when = str(r.get("opened_at") or "")[:16]
+        agree = r.get("agree")
+        agree_s = f"{float(agree):.0%}" if agree is not None else "—"
+        lines.append(
+            f"{when} {r.get('side')} {r.get('grade') or '—'} → {r.get('outcome')}\n"
+            f"  {pips:+.0f} pips · {usd_s} · agree {agree_s}"
+        )
+    return "\n".join(lines)
+
+
 def backtest_text():
     run = JOURNAL.latest_backtest(SYMBOL) or JOURNAL.latest_backtest()
     if not run:
@@ -2183,7 +2346,9 @@ def poll_telegram_commands(state):
                 choice_menu()
                 + "\n\nThe bot only texts a BUY/SELL when a clean setup appears. "
                 f"It scans each new M{SIGNAL_TF_MIN} candle. "
-                "BTC starts on /m1; gold and ETH on /m5. Send /status anytime."
+                "BTC starts on /m1; gold and ETH on /m5. Send /status anytime.\n"
+                "While a signal is open it still watches — it will only reverse "
+                "if a stronger OPPOSITE grade shows up (close old + open new)."
             )
         elif cmd in ("/why", "/last"):
             last = state.get("last_skip") or f"No scan yet — waiting for the next closed M{SIGNAL_TF_MIN} candle."
@@ -2191,6 +2356,13 @@ def poll_telegram_commands(state):
         elif cmd in ("/stats", "/journal", "/db"):
             resolve_shadow_scans(state, force=True)
             send(stats_text(state=state))
+        elif cmd in ("/agree", "/bands", "/agreeband"):
+            resolve_shadow_scans(state, force=True)
+            send(agree_report_text())
+        elif cmd in ("/nearmiss", "/near", "/miss"):
+            send(nearmiss_report_text())
+        elif cmd in ("/trades", "/history", "/closed"):
+            send(trades_report_text())
         elif cmd in ("/backtest", "/bt"):
             send(backtest_text())
 
@@ -2334,7 +2506,14 @@ def step(state):
             state["active"] = None
             maybe_tune_from_journal()
         save_state(state)
-        return  # open-trade loop: skip heavy Kronos scan this tick
+        # Keep scanning while a trade is open so a stronger OPPOSITE can reverse it.
+        if not market_open:
+            return
+        cool = state.get("cooldown_until")
+        cooling = bool(cool and pd.Timestamp.now(tz="UTC") < pd.Timestamp(cool))
+        if state.get("active") and not cooling:
+            scan(state, allow_entry=False, allow_reverse=True)
+        return
 
     if not market_open:
         maybe_heartbeat(state, "Market closed for this symbol — not scanning entries.")
@@ -2342,13 +2521,77 @@ def step(state):
 
     cool = state.get("cooldown_until")
     cooling = bool(cool and pd.Timestamp.now(tz="UTC") < pd.Timestamp(cool))
-    scan(state, allow_entry=not state.get("active") and not cooling)
+    scan(state, allow_entry=not cooling, allow_reverse=False)
 
 
-def scan(state, allow_entry):
+def build_and_send_signal(state, a, reason, scan_id, preface=None):
+    """Create levels, journal the trade, alert owner + channel, set active."""
+    side = a["side"]
+    bid, ask = latest_price()
+    entry = ask if side == "BUY" else bid
+    now = pd.Timestamp.now(tz="UTC")
+    grade = a["grade"]
+    risk_tier = a.get("risk_tier") or "normal"
+    lot = suggested_lot(grade, risk_tier)
+    level_pts = dict(a)
+    level_pts["sl_points"] = sl_points_for(
+        entry,
+        adverse_pts=a.get("adverse_pts") or 0.0,
+        lot=lot,
+        symbol=SYMBOL,
+    )
+    if is_gold():
+        tp_src = max(
+            abs(float(a.get("move") or 0)),
+            abs(float(a.get("end_pts") or 0)),
+            float(level_pts.get("tp2_points") or 0),
+            float(level_pts["sl_points"]),
+        )
+        tp1, tp2, tp3 = gold_tp_points(level_pts["sl_points"], tp_src)
+        level_pts["tp1_points"], level_pts["tp2_points"], level_pts["tp3_points"] = tp1, tp2, tp3
+    else:
+        if level_pts["tp2_points"] < level_pts["sl_points"]:
+            level_pts["tp2_points"] = level_pts["sl_points"]
+            level_pts["tp1_points"] = max(level_pts["tp1_points"], level_pts["sl_points"] * 0.5)
+        level_pts["tp3_points"] = max(
+            float(level_pts.get("tp3_points") or 0),
+            level_pts["tp2_points"] * 1.5,
+            level_pts["tp2_points"] + level_pts["tp1_points"],
+        )
+    sig = {
+        "side": side,
+        "entry": entry,
+        **make_levels(side, entry, level_pts),
+        "time": now.isoformat(),
+        "start": (now.floor("min") + pd.Timedelta(minutes=1)).isoformat(),
+        "status": "open",
+        "tp1_hit": False,
+        "tp2_hit": False,
+        "sl_locked": False,
+        "reason": reason,
+        "symbol": SYMBOL,
+        "grade": grade,
+        "lot": lot,
+        "agree": a["agree"],
+        "rr": a["rr"],
+        "gold_band": a.get("gold_band"),
+        "risk_tier": risk_tier,
+        "scan_id": scan_id,
+    }
+    JOURNAL.open_trade(sig)
+    if preface:
+        # Owner DM only — channel already got the "close old" notice on reverse.
+        send(preface)
+    send_signal_alert(sig)
+    state["active"] = sig
+    state["last_heartbeat"] = now.isoformat()
+    return sig
+
+
+def scan(state, allow_entry, allow_reverse=False):
     """
-    Forecast each new closed candle and record it in the scans table. Only sends
-    a signal when allow_entry (no open trade, no cooldown) and it is graded.
+    Forecast each new closed candle and record it in the scans table.
+    Sends when allow_entry, or reverses an open trade on a stronger opposite.
     """
     df = get_candles(SIGNAL_TF_MIN, LOOKBACK + 5)
     closed_time = str(pd.Timestamp(df["time"].iloc[-2]))
@@ -2372,9 +2615,15 @@ def scan(state, allow_entry):
     state["last_candle"] = str(candle_time)
     a = analyze(last_close, pred, last_candle)
     reason = a["reason"] if a else "Kronos forecast is flat"
-    taken = bool(a and a["grade"] and allow_entry)
-    if a and a["grade"] and not allow_entry:
+    active = state.get("active")
+    reverse = bool(
+        a and a.get("grade") and active and allow_reverse and should_reverse(active, a)
+    )
+    taken = bool(a and a.get("grade") and (allow_entry or reverse))
+    if a and a.get("grade") and not taken:
         reason += " (not sent: trade open or cooldown)"
+    if reverse:
+        reason += " | REVERSE stronger opposite"
     log.info("judge %s | %s", a["side"] if taken else "SKIP", reason)
     state["last_skip"] = reason
     scan_id = None
@@ -2382,63 +2631,24 @@ def scan(state, allow_entry):
         # Shadow copy priced at the candle close, so taken and skipped setups compare fairly.
         scan_id = JOURNAL.record_scan(scan_row(a, last_close, candle_time, "live", taken=taken))
     if taken:
-        side = a["side"]
-        bid, ask = latest_price()
-        entry = ask if side == "BUY" else bid
-        # Recompute SL/TP from live entry + lot so $ risk ≤ MAX_RISK_USD.
-        now = pd.Timestamp.now(tz="UTC")
-        grade = a["grade"]
-        risk_tier = a.get("risk_tier") or "normal"
-        lot = suggested_lot(grade, risk_tier)
-        level_pts = dict(a)
-        level_pts["sl_points"] = sl_points_for(
-            entry,
-            adverse_pts=a.get("adverse_pts") or 0.0,
-            lot=lot,
-            symbol=SYMBOL,
-        )
-        if is_gold():
-            tp_src = max(
-                abs(float(a.get("move") or 0)),
-                abs(float(a.get("end_pts") or 0)),
-                float(level_pts.get("tp2_points") or 0),
-                float(level_pts["sl_points"]),
+        preface = None
+        if reverse and active:
+            old_side = active["side"]
+            cancel_active_trade(
+                state,
+                reason=(
+                    f"stronger opposite {a['grade']} {a['side']} "
+                    f"(agree {float(a.get('agree') or 0):.0%} vs {float(active.get('agree') or 0):.0%})"
+                ),
+                outcome="REVERSED",
+                notify_channel=True,
             )
-            tp1, tp2, tp3 = gold_tp_points(level_pts["sl_points"], tp_src)
-            level_pts["tp1_points"], level_pts["tp2_points"], level_pts["tp3_points"] = tp1, tp2, tp3
-        else:
-            if level_pts["tp2_points"] < level_pts["sl_points"]:
-                level_pts["tp2_points"] = level_pts["sl_points"]
-                level_pts["tp1_points"] = max(level_pts["tp1_points"], level_pts["sl_points"] * 0.5)
-            level_pts["tp3_points"] = max(
-                float(level_pts.get("tp3_points") or 0),
-                level_pts["tp2_points"] * 1.5,
-                level_pts["tp2_points"] + level_pts["tp1_points"],
+            preface = (
+                f"⚠️ REVERSE\n"
+                f"Close the open {old_side} — stronger {a['side']} {a['grade']} replacing it.\n"
+                f"New signal follows."
             )
-        sig = {
-            "side": side,
-            "entry": entry,
-            **make_levels(side, entry, level_pts),
-            "time": now.isoformat(),
-            "start": (now.floor("min") + pd.Timedelta(minutes=1)).isoformat(),
-            "status": "open",
-            "tp1_hit": False,
-            "tp2_hit": False,
-            "sl_locked": False,
-            "reason": reason,
-            "symbol": SYMBOL,
-            "grade": grade,
-            "lot": lot,
-            "agree": a["agree"],
-            "rr": a["rr"],
-            "gold_band": a.get("gold_band"),
-            "risk_tier": risk_tier,
-            "scan_id": scan_id,
-        }
-        JOURNAL.open_trade(sig)
-        send_signal_alert(sig)
-        state["active"] = sig
-        state["last_heartbeat"] = pd.Timestamp.now(tz="UTC").isoformat()
+        build_and_send_signal(state, a, reason, scan_id, preface=preface)
     # Skips stay in logs only — no Telegram spam every M5 candle.
     save_state(state)
 
