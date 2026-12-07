@@ -120,12 +120,15 @@ BTC_MIN_RR = float(os.getenv("BTC_MIN_RR", "1.0"))
 BTC_EXPIRE_MULT = float(os.getenv("BTC_EXPIRE_MULT", "2.0"))
 # Prefer earlier TP1 on BTC so more trades resolve before timeout.
 BTC_TP1_FRAC = float(os.getenv("BTC_TP1_FRAC", "0.35"))
-# Gold journal: only 75–90% is +EV (100% / +47 pips). 60–75% and 90%+ lose.
-GOLD_MIN_AGREE = float(os.getenv("GOLD_MIN_AGREE", "0.75"))
-GOLD_MAX_AGREE = float(os.getenv("GOLD_MAX_AGREE", "0.90"))
-GOLD_BAN_HIGH_AGREE = os.getenv("GOLD_BAN_HIGH_AGREE", "1").strip() not in (
-    "0", "false", "False", "no",
-)
+# Gold agree bands (journal: 75–90% best). Soft/outer still allowed with more risk.
+GOLD_CORE_MIN = float(os.getenv("GOLD_CORE_MIN", os.getenv("GOLD_MIN_AGREE", "0.75")))
+GOLD_CORE_MAX = float(os.getenv("GOLD_CORE_MAX", os.getenv("GOLD_MAX_AGREE", "0.90")))
+GOLD_SOFT_MIN = float(os.getenv("GOLD_SOFT_MIN", "0.60"))  # 60–75%: selective
+GOLD_SOFT_MIN_STREAK = int(os.getenv("GOLD_SOFT_MIN_STREAK", "3"))
+# Outer (<60% or >90%): allow as high-risk / smaller size.
+GOLD_ALLOW_OUTER = os.getenv("GOLD_ALLOW_OUTER", "1").strip() not in ("0", "false", "False", "no")
+GOLD_OUTER_LOT_MULT = float(os.getenv("GOLD_OUTER_LOT_MULT", "0.5"))
+GOLD_SOFT_LOT_MULT = float(os.getenv("GOLD_SOFT_LOT_MULT", "0.75"))
 # Mark SAFE/GUARANTEED (weak in gold journal). 1 = still send but labeled; skip = don't send.
 GOLD_MARK_SAFE_GUARANTEED = os.getenv("GOLD_MARK_SAFE_GUARANTEED", "1").strip() not in (
     "0", "false", "False", "no",
@@ -1046,47 +1049,13 @@ def analyze(last_close, pred, last_candle):
                 "streak": streak,
             }
     elif is_gold():
-        # Gold: 6-bar horizon + 60–90% agree. SAFE/GUARANTEED marked (weak in journal).
+        # Gold: 6-bar horizon. Bands set after levels — core 75–90% pushed hardest.
         tp_source = max(target_pts, move, early_move)
         need_move = MIN_MOVE_POINTS
         allow_risky = True
-        min_agree = GOLD_MIN_AGREE
+        # Low floor so grade_entry doesn't kill core-band setups; band rules apply later.
+        min_agree = 0.50
         min_rr = 0.8
-        mid_band = GOLD_MIN_AGREE <= agree <= GOLD_MAX_AGREE
-        if GOLD_BAN_HIGH_AGREE and not mid_band:
-            confirmed = candle_confirms(side, last_candle)
-            if agree > GOLD_MAX_AGREE:
-                skip = (
-                    f"gold agree {agree:.0%} > {GOLD_MAX_AGREE:.0%} "
-                    f"(edge is {GOLD_MIN_AGREE:.0%}-{GOLD_MAX_AGREE:.0%})"
-                )
-            else:
-                skip = f"gold agree {agree:.0%} < {GOLD_MIN_AGREE:.0%}"
-            reason = (
-                f"M{SIGNAL_TF_MIN} scan | Kronos next {PRED_LEN * SIGNAL_TF_MIN} min: "
-                f"{points_to_pips(end_pts):+.0f} pips, streak {streak}/{GUARANTEED_STREAK}, "
-                f"{with_it}/{len(closes)} with it ({agree:.0%}), adverse {points_to_pips(adverse_pts):.0f}, "
-                f"SL {points_to_pips(sl_pts):.0f} pips | SKIP: {skip}"
-            )
-            return {
-                "side": side,
-                "end_pts": float(end_pts),
-                "with_it": with_it,
-                "agree": float(agree),
-                "move": float(move),
-                "adverse_pts": float(adverse_pts),
-                "sl_points": float(sl_pts),
-                "tp1_points": float(max(MIN_TP1_POINTS, sl_pts * 0.5)),
-                "tp2_points": float(max(MIN_TP2_POINTS, sl_pts)),
-                "tp3_points": float(max(MIN_TP2_POINTS, sl_pts) * 1.5),
-                "rr": 0.0,
-                "candle_ok": bool(confirmed),
-                "grade": None,
-                "grade_if_candle": None,
-                "skip_reason": skip,
-                "reason": reason,
-                "streak": streak,
-            }
     else:
         tp_source = max(target_pts, move)
         need_move = CRYPTO_MIN_MOVE_POINTS if is_crypto() else MIN_MOVE_POINTS
@@ -1155,25 +1124,72 @@ def analyze(last_close, pred, last_candle):
         f"{with_it}/{len(closes)} with it ({agree:.0%}), adverse {points_to_pips(adverse_pts):.0f}, "
         f"SL {points_to_pips(sl_pts):.0f} pips, RR {rr:.2f}, candle {candle_note}"
     )
-    if grade is None:
-        if REQUIRE_CANDLE and not confirmed:
-            skip_reason = "last candle did not confirm"
-        elif is_btc() and not allow_risky and (grade_if_candle == "RISKY" or grade is None):
-            skip_reason = "not SAFE/GUARANTEED (BTC RISKY off)"
+    gold_band = None
+    risk_tier = "normal"
+    skip_reason = None
+    if is_gold():
+        if GOLD_CORE_MIN <= agree <= GOLD_CORE_MAX:
+            gold_band = "core"  # 75–90%: push every setup
+        elif GOLD_SOFT_MIN <= agree < GOLD_CORE_MIN:
+            gold_band = "soft"  # 60–75%: selective
         else:
-            skip_reason = "not strong enough"
+            gold_band = "outer"  # <60% or >90%: high risk
+            risk_tier = "high"
+
+        if gold_band == "core":
+            # Push every single one that has direction + basic RR.
+            if grade is None and move > 0 and rr >= min_rr:
+                grade = "RISKY"
+            risk_tier = "core"
+        elif gold_band == "soft":
+            # Check less: need strong early streak; skip weak RISKY.
+            if streak < GOLD_SOFT_MIN_STREAK:
+                grade = None
+                skip_reason = (
+                    f"gold 60-75% needs streak {GOLD_SOFT_MIN_STREAK}+ "
+                    f"(have {streak}) — selective band"
+                )
+            elif grade is None:
+                skip_reason = "gold 60-75% not strong enough"
+            elif grade == "RISKY" and streak < GUARANTEED_STREAK:
+                grade = None
+                skip_reason = "gold 60-75% skips weak RISKY (need SAFE/GUARANTEED or stronger streak)"
+            else:
+                risk_tier = "soft"
+        elif gold_band == "outer":
+            if not GOLD_ALLOW_OUTER:
+                grade = None
+                skip_reason = f"gold agree {agree:.0%} outside bands (outer disabled)"
+            elif move <= 0 or rr < min_rr:
+                grade = None
+                skip_reason = "gold outer band too weak (need move + RR)"
+            else:
+                # Increasing risk: always label RISKY, smaller size later.
+                grade = "RISKY"
+                risk_tier = "high"
+
+    if grade is None:
+        if skip_reason is None:
+            if REQUIRE_CANDLE and not confirmed:
+                skip_reason = "last candle did not confirm"
+            elif is_btc() and not allow_risky and (grade_if_candle == "RISKY" or grade is None):
+                skip_reason = "not SAFE/GUARANTEED (BTC RISKY off)"
+            else:
+                skip_reason = "not strong enough"
         reason += f" | SKIP: {skip_reason}"
-    elif is_gold() and grade in ("SAFE", "GUARANTEED"):
+    elif is_gold() and grade in ("SAFE", "GUARANTEED") and gold_band != "outer":
         if GOLD_SKIP_SAFE_GUARANTEED:
-            skip_reason = f"gold {grade} skipped (journal weak — prefer RISKY in 60-90%)"
+            skip_reason = f"gold {grade} skipped (journal weak)"
             grade = None
             reason += f" | SKIP: {skip_reason}"
         else:
             skip_reason = None
-            reason += f" | {grade} ENTRY (MARKED — gold journal weak on SAFE/GUARANTEED)"
+            mark = f" · band {gold_band}" if gold_band else ""
+            reason += f" | {grade} ENTRY (MARKED{mark})"
     else:
         skip_reason = None
-        reason += f" | {grade} ENTRY"
+        band_note = f" · {gold_band}/{risk_tier}" if gold_band else ""
+        reason += f" | {grade} ENTRY{band_note}"
     return {
         "side": side,
         "end_pts": float(end_pts),
@@ -1192,6 +1208,8 @@ def analyze(last_close, pred, last_candle):
         "skip_reason": skip_reason,
         "reason": reason,
         "streak": streak,
+        "gold_band": gold_band,
+        "risk_tier": risk_tier,
     }
 
 
@@ -1525,13 +1543,17 @@ def price_move_usd(entry, exit_price, side):
     return (float(exit_price) - float(entry)) * direction
 
 
-def suggested_lot(grade):
-    """Pick lot from grade. LOT_SIZE = SAFE; GUARANTEED bigger, RISKY smaller."""
+def suggested_lot(grade, risk_tier="normal"):
+    """Pick lot from grade (+ gold band risk: soft/outer size down)."""
     mult = {
         "GUARANTEED": LOT_MULT_GUARANTEED,
         "SAFE": LOT_MULT_SAFE,
         "RISKY": LOT_MULT_RISKY,
     }.get(grade or "SAFE", LOT_MULT_SAFE)
+    if risk_tier == "soft":
+        mult *= GOLD_SOFT_LOT_MULT
+    elif risk_tier == "high":
+        mult *= GOLD_OUTER_LOT_MULT
     lot = LOT_SIZE * mult
     # Exness micro step
     lot = max(LOT_MIN, round(lot + 1e-9, 2))
@@ -1541,7 +1563,7 @@ def suggested_lot(grade):
 def lot_of(sig):
     if sig.get("lot") is not None:
         return float(sig["lot"])
-    return suggested_lot(sig.get("grade"))
+    return suggested_lot(sig.get("grade"), sig.get("risk_tier") or "normal")
 
 
 def pnl_usd(entry, exit_price, side, lot=None, symbol=None):
@@ -1610,7 +1632,10 @@ def owner_signal_message(sig):
         f"{marked}\n"
         f"📊 Why\n{sig.get('reason') or '—'}\n\n"
         f"📦 Size\n"
-        f"Lot {lot:.2f}  ({grade} · SAFE base {LOT_SIZE:.2f})\n\n"
+        f"Lot {lot:.2f}  ({grade}"
+        f"{(' · ' + str(sig.get('gold_band'))) if sig.get('gold_band') else ''}"
+        f"{(' · risk ' + str(sig.get('risk_tier'))) if sig.get('risk_tier') and sig.get('risk_tier') not in ('normal', 'core') else ''}"
+        f" · SAFE base {LOT_SIZE:.2f})\n\n"
         f"📍 ENTRY: {fmt(sig['entry'])}\n"
         f"🛑 STOP LOSS: {fmt(sig['sl'])}\n"
         f"   −{sl_pips:.0f} pips\n"
@@ -2108,7 +2133,8 @@ def scan(state, allow_entry):
         )
         now = pd.Timestamp.now(tz="UTC")
         grade = a["grade"]
-        lot = suggested_lot(grade)
+        risk_tier = a.get("risk_tier") or "normal"
+        lot = suggested_lot(grade, risk_tier)
         sig = {
             "side": side,
             "entry": entry,
@@ -2125,6 +2151,8 @@ def scan(state, allow_entry):
             "lot": lot,
             "agree": a["agree"],
             "rr": a["rr"],
+            "gold_band": a.get("gold_band"),
+            "risk_tier": risk_tier,
             "scan_id": scan_id,
         }
         JOURNAL.open_trade(sig)
