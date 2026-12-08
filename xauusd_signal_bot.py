@@ -23,6 +23,7 @@ import os
 import random
 import sys
 import time
+from datetime import datetime, timezone
 
 import pandas as pd
 import requests
@@ -159,8 +160,15 @@ GOLD_SOFT_MIN = float(os.getenv("GOLD_SOFT_MIN", "0.60"))  # 60–75%: selective
 GOLD_SOFT_MIN_STREAK = int(os.getenv("GOLD_SOFT_MIN_STREAK", "2"))  # 60–75%: streak 2+ is enough
 # Outer (<60% or >90%): allow as high-risk / smaller size.
 GOLD_ALLOW_OUTER = os.getenv("GOLD_ALLOW_OUTER", "1").strip() not in ("0", "false", "False", "no")
+# Ban the weak outer leg (agree <60%) — journal: losers / evening bleed. Keep 90%+ outer.
+GOLD_BAN_LOW_OUTER = os.getenv("GOLD_BAN_LOW_OUTER", "1").strip() not in (
+    "0", "false", "False", "no",
+)
 GOLD_OUTER_LOT_MULT = float(os.getenv("GOLD_OUTER_LOT_MULT", "0.5"))
 GOLD_SOFT_LOT_MULT = float(os.getenv("GOLD_SOFT_LOT_MULT", "0.75"))
+# Gold quiet hours (local): no new entries. Evening UTC+3 bled hard Dec 8.
+GOLD_QUIET_HOURS = os.getenv("GOLD_QUIET_HOURS", "16-23").strip()  # "" = off
+GOLD_QUIET_TZ = os.getenv("GOLD_QUIET_TZ", "Asia/Riyadh").strip() or "Asia/Riyadh"
 # Mark SAFE/GUARANTEED (weak in gold journal). 1 = still send but labeled; skip = don't send.
 GOLD_MARK_SAFE_GUARANTEED = os.getenv("GOLD_MARK_SAFE_GUARANTEED", "1").strip() not in (
     "0", "false", "False", "no",
@@ -183,8 +191,8 @@ HEARTBEAT_MINUTES = float(os.getenv("HEARTBEAT_MINUTES", "0"))  # 0 = no "still 
 # After an SL, wait before the next entry (stops chase/revenge signals).
 COOLDOWN_MINUTES = float(os.getenv("COOLDOWN_MINUTES", "15"))
 # Consecutive losing pips (display pips) → longer pause so we stop chasing a cold tape.
-STREAK_COOLDOWN_PIPS = float(os.getenv("STREAK_COOLDOWN_PIPS", "80"))
-STREAK_COOLDOWN_MINUTES = float(os.getenv("STREAK_COOLDOWN_MINUTES", "45"))
+STREAK_COOLDOWN_PIPS = float(os.getenv("STREAK_COOLDOWN_PIPS", "60"))
+STREAK_COOLDOWN_MINUTES = float(os.getenv("STREAK_COOLDOWN_MINUTES", "60"))
 # Win hype spam guard — only one short "booom" every N seconds (never on SL).
 HYPE_MIN_SECONDS = float(os.getenv("HYPE_MIN_SECONDS", "2700"))  # 45 min
 # Replace open trade only with a stronger OPPOSITE setup (not every contrary signal).
@@ -352,6 +360,37 @@ def expire_limit_hours():
     # BTC M1: floor 0.75h so a dead trade doesn't eat the whole night.
     floor_h = 0.75 if is_btc() else 1.0
     return min(EXPIRE_HOURS, max(floor_h, horizon_h * mult))
+
+
+def gold_quiet_hours_active():
+    """
+    True during GOLD_QUIET_HOURS in GOLD_QUIET_TZ (default 16–23 Asia/Riyadh = UTC+3).
+    Only applies to gold. Empty GOLD_QUIET_HOURS disables.
+    """
+    if not is_gold() or not GOLD_QUIET_HOURS:
+        return False, None
+    raw = GOLD_QUIET_HOURS.replace(" ", "")
+    if "-" not in raw:
+        return False, None
+    try:
+        a, b = raw.split("-", 1)
+        start_h, end_h = int(a), int(b)
+    except ValueError:
+        return False, None
+    try:
+        from zoneinfo import ZoneInfo
+
+        tz = ZoneInfo(GOLD_QUIET_TZ)
+    except Exception:
+        tz = timezone.utc
+    now_local = datetime.now(tz)
+    hour = now_local.hour
+    if start_h <= end_h:
+        active = start_h <= hour <= end_h
+    else:
+        # wraps midnight e.g. 22-3
+        active = hour >= start_h or hour <= end_h
+    return active, now_local
 
 
 def note_trade_result_for_streak(state, result_pips, outcome):
@@ -1492,6 +1531,13 @@ def analyze(last_close, pred, last_candle):
             if not GOLD_ALLOW_OUTER:
                 grade = None
                 skip_reason = f"gold agree {agree:.0%} outside bands (outer disabled)"
+            elif GOLD_BAN_LOW_OUTER and agree < GOLD_SOFT_MIN:
+                # <60% was the evening bleed — skip. 90%+ outer still allowed.
+                grade = None
+                skip_reason = (
+                    f"gold agree {agree:.0%} < {GOLD_SOFT_MIN:.0%} "
+                    f"(low-outer banned)"
+                )
             elif move <= 0 or rr < min_rr:
                 grade = None
                 skip_reason = "gold outer band too weak (need move + RR)"
@@ -2904,7 +2950,20 @@ def step(state):
     if not news_block and state.get("news_block_notified"):
         state["news_block_notified"] = False
         save_state(state)
-    allow_entry = not cooling and not news_block
+    quiet, quiet_local = gold_quiet_hours_active()
+    if quiet and not state.get("quiet_notified"):
+        send(
+            f"⏸ Gold quiet hours — no new entries\n"
+            f"Window {GOLD_QUIET_HOURS} ({GOLD_QUIET_TZ})\n"
+            f"Local now {quiet_local.strftime('%H:%M') if quiet_local else '?'}\n"
+            f"Evening tape was chopping — waiting it out."
+        )
+        state["quiet_notified"] = True
+        save_state(state)
+    if not quiet and state.get("quiet_notified"):
+        state["quiet_notified"] = False
+        save_state(state)
+    allow_entry = not cooling and not news_block and not quiet
     scan(state, allow_entry=allow_entry, allow_reverse=False)
 
 
