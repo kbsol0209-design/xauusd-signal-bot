@@ -1,12 +1,11 @@
 """
-USD economic calendar → Telegram news channel.
+USD economic calendar for the signal bot owner (private DM only).
 
-Uses the free ShowMyTrades public calendar (no API key).
-Posts:
-  1) pre-release warning (market may spike)
-  2) result card when Actual prints
+- Warns YOU before releases that can spike gold/USD
+- Withholds new signal entries around those windows
+- DMs you the result + likely impact notes when Actual prints
 
-State of posted event ids is kept by the bot (passed in/out of poll()).
+No separate Telegram channel. Uses ShowMyTrades public calendar (no API key).
 """
 from __future__ import annotations
 
@@ -21,22 +20,21 @@ import requests
 
 log = logging.getLogger("signal-bot.news")
 
-NEWS_CHANNEL_ID = str(os.getenv("TELEGRAM_NEWS_CHANNEL_ID", "")).strip()
 NEWS_ENABLED = os.getenv("NEWS_ENABLED", "1").strip() not in ("0", "false", "False", "no")
 NEWS_CURRENCIES = os.getenv("NEWS_CURRENCIES", "USD").strip() or "USD"
 NEWS_IMPACT = os.getenv("NEWS_IMPACT", "high,medium").strip() or "high,medium"
 NEWS_DAYS = int(os.getenv("NEWS_DAYS", "2"))
 NEWS_POLL_SECONDS = float(os.getenv("NEWS_POLL_SECONDS", "120"))
-NEWS_WARN_MINUTES = float(os.getenv("NEWS_WARN_MINUTES", "20"))
-# Optional: block new signal entries around high-impact releases.
+NEWS_WARN_MINUTES = float(os.getenv("NEWS_WARN_MINUTES", "30"))
+# Block new signal entries around these impact levels (default: high + medium).
 NEWS_BLOCK_ENTRIES = os.getenv("NEWS_BLOCK_ENTRIES", "1").strip() not in (
     "0", "false", "False", "no",
 )
-NEWS_BLOCK_BEFORE_MIN = float(os.getenv("NEWS_BLOCK_BEFORE_MIN", "15"))
-NEWS_BLOCK_AFTER_MIN = float(os.getenv("NEWS_BLOCK_AFTER_MIN", "15"))
+NEWS_BLOCK_BEFORE_MIN = float(os.getenv("NEWS_BLOCK_BEFORE_MIN", "20"))
+NEWS_BLOCK_AFTER_MIN = float(os.getenv("NEWS_BLOCK_AFTER_MIN", "20"))
 NEWS_BLOCK_IMPACT = {
     x.strip().lower()
-    for x in os.getenv("NEWS_BLOCK_IMPACT", "high").split(",")
+    for x in os.getenv("NEWS_BLOCK_IMPACT", "high,medium").split(",")
     if x.strip()
 }
 NEWS_TZ_NAME = os.getenv("NEWS_TZ", "Asia/Jakarta").strip() or "Asia/Jakarta"
@@ -48,15 +46,33 @@ CALENDAR_URL = os.getenv(
 try:
     NEWS_TZ = ZoneInfo(NEWS_TZ_NAME)
 except Exception:
-    NEWS_TZ = timezone(timedelta(hours=7))  # WIB fallback
+    NEWS_TZ = timezone(timedelta(hours=7))
 
 _last_poll = 0.0
 _cache_events = []
 _cache_at = 0.0
 
+# Keywords → how the print usually hits gold / USD (owner notes).
+_GOLD_NOTES = (
+    (("nonfarm", "nfp", "payroll", "unemployment", "jobless", "adp employment"), 
+     "Jobs data — usually big USD + gold swings. Expect fakeouts both ways."),
+    (("cpi", "ppi", "pce", "inflation", "core"),
+     "Inflation print — classic gold/USD mover. Spikes then often reverses."),
+    (("fomc", "interest rate", "fed ", "federal funds", "powell", "rate decision"),
+     "Fed / rates — can reprice gold hard. Best to stay flat through the window."),
+    (("gdp",),
+     "GDP — medium–high USD move risk; gold can whip with dollar."),
+    (("retail sales", "consumer confidence", "ism", "pmi"),
+     "Growth / demand data — USD reaction can drag gold with it."),
+    (("trade balance", "exports", "imports"),
+     "Trade data — usually milder, but can still spike if the miss is large."),
+    (("crude", "eia", "oil"),
+     "Oil inventory — more energy than gold, but risk-on/off spillover possible."),
+)
+
 
 def enabled():
-    return bool(NEWS_ENABLED and NEWS_CHANNEL_ID)
+    return bool(NEWS_ENABLED)
 
 
 def _impact_emoji(level: str) -> str:
@@ -78,8 +94,11 @@ def _fmt_when(iso_utc: str) -> str:
     try:
         dt = datetime.fromisoformat(iso_utc.replace("Z", "+00:00"))
         local = dt.astimezone(NEWS_TZ)
-        # Match sample: 08/12/2026 20:30 WIB
-        tz_label = "WIB" if "Jakarta" in NEWS_TZ_NAME or NEWS_TZ_NAME.endswith("WIB") else local.tzname() or NEWS_TZ_NAME
+        tz_label = (
+            "WIB"
+            if "Jakarta" in NEWS_TZ_NAME or NEWS_TZ_NAME.upper().endswith("WIB")
+            else (local.tzname() or NEWS_TZ_NAME)
+        )
         return f"{local.strftime('%d/%m/%Y %H:%M')} {tz_label}"
     except Exception:
         return iso_utc
@@ -96,7 +115,7 @@ def _parse_num(val):
     s = str(val).strip()
     if not s or s in ("—", "-", "n/a", "N/A"):
         return None
-    s = s.replace(",", "").replace("$", "").replace("%", "").replace("B", "").replace("M", "").replace("K", "")
+    s = s.replace(",", "").replace("$", "").replace("%", "")
     s = re.sub(r"[^0-9.\-+]", "", s)
     try:
         return float(s)
@@ -104,44 +123,61 @@ def _parse_num(val):
         return None
 
 
-def _impact_blurb(actual, forecast, previous):
-    """Best-effort note — many series need event-specific direction for USD."""
+def gold_impact_note(title: str, impact: str) -> str:
+    t = (title or "").lower()
+    for keys, note in _GOLD_NOTES:
+        if any(k in t for k in keys):
+            return note
+    lvl = (impact or "").lower()
+    if lvl == "high":
+        return "High-impact USD event — gold can go unpredictable. Prefer flat / no new entries."
+    if lvl == "medium":
+        return "Medium USD event — possible spike. Safer to wait out the window."
+    return "Lower-impact print — still watch spread/whips if you're in a trade."
+
+
+def _vs_forecast_blurb(actual, forecast):
     a = _parse_num(actual)
     f = _parse_num(forecast)
     if a is None or f is None:
-        return "📈 The initial USD impact cannot be determined automatically"
+        return "The initial USD impact cannot be determined automatically (missing forecast/actual)."
     if a > f:
-        return "📈 Actual came in above forecast — USD reaction depends on the series"
+        return "Actual came in above forecast — USD often firms (gold may soften), but direction is not guaranteed."
     if a < f:
-        return "📉 Actual came in below forecast — USD reaction depends on the series"
-    return "➖ Actual matched forecast — initial USD impact unclear"
+        return "Actual came in below forecast — USD often softens (gold may catch a bid), but direction is not guaranteed."
+    return "Actual matched forecast — initial USD/gold impact unclear; watch the first 5–15 minutes."
 
 
 def format_warning(ev: dict) -> str:
     impact = ev.get("impact") or ""
+    title = ev.get("title") or "—"
     return (
-        f"⚠️ <b>USD NEWS SOON — MARKET MAY SPIKE</b>\n\n"
-        f"{_impact_emoji(impact)} Impact: <b>{_impact_label(impact)}</b>\n"
-        f"📰 Event: <b>{ev.get('title') or '—'}</b>\n"
+        f"⏸ ADMIN — withholding new signals\n\n"
+        f"📊 USD NEWS WINDOW\n"
+        f"{_impact_emoji(impact)} Impact: {_impact_label(impact)}\n"
+        f"📰 Event: {title}\n"
         f"🕒 Scheduled: {_fmt_when(ev.get('time') or '')}\n\n"
         f"🎯 Forecast: {_dash(ev.get('forecast'))}\n"
         f"📉 Previous: {_dash(ev.get('previous'))}\n\n"
-        f"Gold / USD can go crazy around this print — "
-        f"tighten risk or wait for the dust to settle."
+        f"⚡ Likely effect:\n{gold_impact_note(title, impact)}\n\n"
+        f"No new BUY/SELL until the window ends "
+        f"({NEWS_BLOCK_BEFORE_MIN:.0f} min before → {NEWS_BLOCK_AFTER_MIN:.0f} min after)."
     )
 
 
 def format_result(ev: dict) -> str:
     impact = ev.get("impact") or ""
+    title = ev.get("title") or "—"
     return (
-        f"📊 <b>USD ECONOMIC RELEASE RESULT</b>\n\n"
-        f"{_impact_emoji(impact)} Impact: <b>{_impact_label(impact)}</b>\n"
-        f"📰 Event: <b>{ev.get('title') or '—'}</b>\n"
+        f"📊 USD ECONOMIC RELEASE RESULT (admin)\n\n"
+        f"{_impact_emoji(impact)} Impact: {_impact_label(impact)}\n"
+        f"📰 Event: {title}\n"
         f"🕒 Scheduled: {_fmt_when(ev.get('time') or '')}\n\n"
         f"✅ Actual: {_dash(ev.get('actual'))}\n"
         f"🎯 Forecast: {_dash(ev.get('forecast'))}\n"
         f"📉 Previous: {_dash(ev.get('previous'))}\n\n"
-        f"{_impact_blurb(ev.get('actual'), ev.get('forecast'), ev.get('previous'))}"
+        f"⚡ Likely effect:\n{gold_impact_note(title, impact)}\n\n"
+        f"📈 {_vs_forecast_blurb(ev.get('actual'), ev.get('forecast'))}"
     )
 
 
@@ -171,7 +207,7 @@ def fetch_events(force=False):
         return _cache_events or []
 
 
-def _event_ts(ev) -> datetime | None:
+def _event_ts(ev):
     try:
         return datetime.fromisoformat(str(ev.get("time") or "").replace("Z", "+00:00"))
     except Exception:
@@ -179,11 +215,13 @@ def _event_ts(ev) -> datetime | None:
 
 
 def news_blocks_entries(now=None):
-    """True if a high-impact (configurable) release is inside the block window."""
-    if not NEWS_BLOCK_ENTRIES:
+    """True if a watched-impact release is inside the block window."""
+    if not enabled() or not NEWS_BLOCK_ENTRIES:
         return False, None
     now = now or datetime.now(timezone.utc)
-    for ev in fetch_events():
+    # Refresh cache lightly
+    fetch_events()
+    for ev in _cache_events or []:
         impact = str(ev.get("impact") or "").lower()
         if NEWS_BLOCK_IMPACT and impact not in NEWS_BLOCK_IMPACT:
             continue
@@ -197,11 +235,9 @@ def news_blocks_entries(now=None):
     return False, None
 
 
-def poll(state, send_fn):
+def poll(state, send_owner):
     """
-    Check calendar; post warn/result once each to NEWS_CHANNEL_ID.
-    send_fn(chat_id, text, parse_mode=...) — usually bot.send_to
-    Mutates state['news_posted'] dict.
+    DM the owner warn/result once each. send_owner(text) → private chat only.
     """
     global _last_poll
     if not enabled():
@@ -223,29 +259,31 @@ def poll(state, send_fn):
         when = _event_ts(ev)
         if when is None:
             continue
+        impact = str(ev.get("impact") or "").lower()
+        # Only DM / track events we actually block or warn on
+        if NEWS_BLOCK_IMPACT and impact not in NEWS_BLOCK_IMPACT:
+            # Still allow warn for high if somehow filtered differently — skip
+            if impact not in {x.strip().lower() for x in NEWS_IMPACT.split(",") if x.strip()}:
+                continue
+
         flags = posted.get(eid) or {}
         actual = str(ev.get("actual") or "").strip()
 
-        # Pre-warn in the window [warn_minutes before, release time]
-        warn_start = when - timedelta(minutes=NEWS_WARN_MINUTES)
-        if not flags.get("warned") and warn_start <= now < when:
-            send_fn(NEWS_CHANNEL_ID, format_warning(ev), parse_mode="HTML")
+        warn_start = when - timedelta(minutes=max(NEWS_WARN_MINUTES, NEWS_BLOCK_BEFORE_MIN))
+        if not flags.get("warned") and warn_start <= now < when + timedelta(minutes=1):
+            send_owner(format_warning(ev))
             flags["warned"] = True
             posted[eid] = flags
-            log.info("news warn posted: %s", eid)
+            log.info("news warn DM: %s", eid)
 
-        # Result when Actual appears (and we haven't posted it)
         if actual and not flags.get("result"):
-            # Only care about recent releases (skip ancient backlog on first boot)
             if when >= now - timedelta(hours=6):
-                send_fn(NEWS_CHANNEL_ID, format_result(ev), parse_mode="HTML")
+                send_owner(format_result(ev))
                 flags["result"] = True
                 posted[eid] = flags
-                log.info("news result posted: %s actual=%s", eid, actual)
+                log.info("news result DM: %s", eid)
 
-    # Prune old ids (keep last ~200)
     if len(posted) > 200:
-        # drop oldest by sorting keys (ids embed timestamps often)
         for key in sorted(posted.keys())[:-150]:
             posted.pop(key, None)
     state["news_posted"] = posted

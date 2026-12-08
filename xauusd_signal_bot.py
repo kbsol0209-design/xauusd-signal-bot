@@ -2644,18 +2644,26 @@ def poll_telegram_commands(state):
             upcoming = []
             try:
                 for item in news_calendar.fetch_events(force=True)[:8]:
+                    note = news_calendar.gold_impact_note(
+                        item.get("title") or "", item.get("impact") or ""
+                    )
                     upcoming.append(
-                        f"· {item.get('impact', '?').upper()} {item.get('title')} @ {item.get('time')}"
+                        f"· {(item.get('impact') or '?').upper()} {item.get('title')}\n"
+                        f"  {item.get('time')}\n"
+                        f"  → {note}"
                     )
             except Exception as exc:
                 upcoming = [f"(fetch failed: {exc})"]
             send(
-                f"USD news channel: "
-                f"{'ON' if news_calendar.enabled() else 'OFF — set TELEGRAM_NEWS_CHANNEL_ID'}\n"
-                f"Impact filter: {news_calendar.NEWS_IMPACT}\n"
-                f"Warn {news_calendar.NEWS_WARN_MINUTES:.0f} min before · "
-                f"block entries: {'yes' if news_calendar.NEWS_BLOCK_ENTRIES else 'no'}\n"
-                f"Now blocking: {'YES — ' + ((ev or {}).get('title') or '') if blocked else 'no'}\n\n"
+                f"USD news guard (admin DM only): "
+                f"{'ON' if news_calendar.enabled() else 'OFF'}\n"
+                f"Watch impact: {news_calendar.NEWS_IMPACT}\n"
+                f"Block entries: {'yes' if news_calendar.NEWS_BLOCK_ENTRIES else 'no'} "
+                f"({news_calendar.NEWS_BLOCK_BEFORE_MIN:.0f}m before → "
+                f"{news_calendar.NEWS_BLOCK_AFTER_MIN:.0f}m after) "
+                f"on {', '.join(sorted(news_calendar.NEWS_BLOCK_IMPACT)) or '—'}\n"
+                f"Now withholding signals: "
+                f"{'YES — ' + ((ev or {}).get('title') or '') if blocked else 'no'}\n\n"
                 f"Upcoming:\n" + ("\n".join(upcoming) if upcoming else "(none)")
             )
         elif cmd == "/auto":
@@ -2713,7 +2721,8 @@ def save_state(state):
 def step(state):
     poll_telegram_commands(state)
     try:
-        news_calendar.poll(state, send_to)
+        # Owner DM only — never posts news to the VIP channel.
+        news_calendar.poll(state, send)
     except Exception as news_exc:
         log.debug("news poll failed: %s", news_exc)
     ensure_mt5()
@@ -3117,9 +3126,9 @@ def main():
         f"Entries are labeled RISKY / SAFE / GUARANTEED (confidence only).\n"
         f"Private DM = detailed + suggested lot. "
         f"Channel = VIP ET card{' ON' if CHANNEL_ID else ' (set TELEGRAM_CHANNEL_ID)'}.\n"
-        f"News channel = USD calendar"
-        f"{' ON' if news_calendar.enabled() else ' (set TELEGRAM_NEWS_CHANNEL_ID)'}.\n"
-        f"Only entries and trade updates are texted. /stats = win rates, /news = calendar.\n\n"
+        f"News guard = withhold entries around USD prints"
+        f"{' ON' if news_calendar.enabled() else ' OFF'} (admin DM only · /news).\n"
+        f"Only entries and trade updates go to the VIP channel.\n\n"
         f"{choice_menu()}"
     )
     state["market_open"] = None  # force a fresh open/closed notice after start
