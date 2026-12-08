@@ -50,6 +50,7 @@ _load_dotenv(os.path.join(BOT_DIR, ".env"))
 
 from journal import JOURNAL, summarize_scans, summarize_trades, to_ts  # noqa: E402
 import autotrade  # noqa: E402
+import news_calendar  # noqa: E402
 
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 # Your private chat (detailed signals + commands). Keep this as your user id.
@@ -316,6 +317,7 @@ def choice_menu():
         "/autostatus — auto-trade caps + kill switch\n"
         "/pnl — today + all-time profit/loss\n"
         "/resetdaily — zero today's P/L (all-time kept)\n"
+        "/news — USD economic calendar status\n"
         "/backtest — last backtest result\n"
         "/help"
     )
@@ -2637,6 +2639,25 @@ def poll_telegram_commands(state):
             # Explicit command — wipes lifetime book too.
             autotrade.reset_all()
             send("Daily + all-time P/L wiped.\n\n" + autotrade.pnl_text())
+        elif cmd in ("/news", "/calendar", "/econ"):
+            blocked, ev = news_calendar.news_blocks_entries()
+            upcoming = []
+            try:
+                for item in news_calendar.fetch_events(force=True)[:8]:
+                    upcoming.append(
+                        f"· {item.get('impact', '?').upper()} {item.get('title')} @ {item.get('time')}"
+                    )
+            except Exception as exc:
+                upcoming = [f"(fetch failed: {exc})"]
+            send(
+                f"USD news channel: "
+                f"{'ON' if news_calendar.enabled() else 'OFF — set TELEGRAM_NEWS_CHANNEL_ID'}\n"
+                f"Impact filter: {news_calendar.NEWS_IMPACT}\n"
+                f"Warn {news_calendar.NEWS_WARN_MINUTES:.0f} min before · "
+                f"block entries: {'yes' if news_calendar.NEWS_BLOCK_ENTRIES else 'no'}\n"
+                f"Now blocking: {'YES — ' + ((ev or {}).get('title') or '') if blocked else 'no'}\n\n"
+                f"Upcoming:\n" + ("\n".join(upcoming) if upcoming else "(none)")
+            )
         elif cmd == "/auto":
             parts = text.split()
             if len(parts) < 2 or parts[1].lower() not in ("on", "off", "1", "0", "status"):
@@ -2691,6 +2712,10 @@ def save_state(state):
 # --------------------------------------------------------------------- loop
 def step(state):
     poll_telegram_commands(state)
+    try:
+        news_calendar.poll(state, send_to)
+    except Exception as news_exc:
+        log.debug("news poll failed: %s", news_exc)
     ensure_mt5()
     market_open = sync_market_status(state)
     resolve_shadow_scans(state)
@@ -2855,7 +2880,23 @@ def step(state):
 
     cool = state.get("cooldown_until")
     cooling = bool(cool and pd.Timestamp.now(tz="UTC") < pd.Timestamp(cool))
-    scan(state, allow_entry=not cooling, allow_reverse=False)
+    news_block, news_ev = news_calendar.news_blocks_entries()
+    if news_block and not state.get("news_block_notified"):
+        title = (news_ev or {}).get("title") or "USD release"
+        when = (news_ev or {}).get("time") or ""
+        send(
+            f"⏸ News pause — no new entries\n"
+            f"{title}\n"
+            f"{when}\n"
+            f"High-impact window active (before/after print)."
+        )
+        state["news_block_notified"] = True
+        save_state(state)
+    if not news_block and state.get("news_block_notified"):
+        state["news_block_notified"] = False
+        save_state(state)
+    allow_entry = not cooling and not news_block
+    scan(state, allow_entry=allow_entry, allow_reverse=False)
 
 
 def build_and_send_signal(state, a, reason, scan_id, preface=None):
@@ -3076,7 +3117,9 @@ def main():
         f"Entries are labeled RISKY / SAFE / GUARANTEED (confidence only).\n"
         f"Private DM = detailed + suggested lot. "
         f"Channel = VIP ET card{' ON' if CHANNEL_ID else ' (set TELEGRAM_CHANNEL_ID)'}.\n"
-        f"Only entries and trade updates are texted. /stats = win rates, /backtest = last test.\n\n"
+        f"News channel = USD calendar"
+        f"{' ON' if news_calendar.enabled() else ' (set TELEGRAM_NEWS_CHANNEL_ID)'}.\n"
+        f"Only entries and trade updates are texted. /stats = win rates, /news = calendar.\n\n"
         f"{choice_menu()}"
     )
     state["market_open"] = None  # force a fresh open/closed notice after start
