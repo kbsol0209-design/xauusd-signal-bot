@@ -347,7 +347,7 @@ def expire_limit_hours():
     return min(EXPIRE_HOURS, max(floor_h, horizon_h * mult))
 
 
-def cancel_active_trade(state, reason, outcome="CANCELLED", notify_channel=False):
+def cancel_active_trade(state, reason, outcome="CANCELLED", notify_channel=False, channel_reason=None):
     """Stop monitoring an open signal (symbol/TF switch / reverse). Tell Telegram + journal."""
     sig = state.get("active")
     if not sig or sig.get("status") == "closed":
@@ -372,13 +372,14 @@ def cancel_active_trade(state, reason, outcome="CANCELLED", notify_channel=False
     )
     send(owner_msg)
     if notify_channel and CHANNEL_ID:
+        ch_reason = channel_reason or reason
         send_to(
             CHANNEL_ID,
             (
                 f"🔰 <b>{BRAND_NAME}</b>\n\n"
                 f"⚠️ Close the open <b>{sig['side']}</b> {pretty_symbol(sym)}\n"
-                f"Replaced — {reason}\n"
-                f"{pips:+.0f} pips at replace · {money(gained)}\n"
+                f"Replaced — {ch_reason}\n"
+                f"{pips:+.0f} pips at replace ·\n"
                 f"━━━━━━━━━━━━━━━━\n"
                 f"<b>{BRAND_NAME}</b>"
             ),
@@ -2102,8 +2103,8 @@ def send_event_alert(sig, event, price):
     # Silent internal trail — never announce LOCK / "move your SL".
     if event in ("LOCK", "LOCK2"):
         return
-    # TP / lock-win: short hype, then details. First SL: dramatic L, then details.
-    if event in ("TP1", "TP2", "TP3", "TP1_LOCK", "TP2_LOCK"):
+    # Mid-trade TP hits get hype (emoji after text). Closing cards skip a second smash.
+    if event in ("TP1", "TP2", "TP3"):
         hype = _tp_hype_short(event)
         send_to(CHAT_ID, hype)
         if CHANNEL_ID:
@@ -2113,6 +2114,7 @@ def send_event_alert(sig, event, price):
         send_to(CHAT_ID, sad)
         if CHANNEL_ID:
             send_to(CHANNEL_ID, sad)
+    # TP1_LOCK / TP2_LOCK: closed card only (hype already sent on TP1/TP2).
     send_to(CHAT_ID, owner_event_message(sig, event, price))
     if CHANNEL_ID:
         send_to(CHANNEL_ID, channel_event_message(sig, event, price), parse_mode="HTML")
@@ -2267,35 +2269,86 @@ def channel_signal_message(sig):
     )
 
 
-_TP_HYPE_SHORT = [
-    "🔥 booooooomm",
-    "🔥 smashhh",
-    "🔥 BOOOOM",
-    "✅ smasheddd",
-    "🔥 yesssss",
-    "✅ there it issss",
-    "🔥 lets goooo",
-    "✅ cleaned it",
-]
+# Rotate phrase style so we don't spam the same boom every time.
+_HYPE_KINDS = ("boom", "smash", "yes", "letsgo", "cleaned", "there")
+_last_hype_kind = None
 
 _SL_SAD_SHORT = [
-    "🚨 we lost this one…",
-    "🛑 stopped out — painful L",
-    "🚨 SL took us — sad day",
-    "🛑 cut — we give this one back",
-    "🚨 dead trade — first stop hit",
-    "🛑 ouch… signal closed on SL",
-    "🚨 not our trade — SL ended it",
-    "🛑 packed it in — we lost",
+    "we lost this one… 🚨",
+    "stopped out — painful L 🛑",
+    "SL took us — sad day 🚨",
+    "cut — we give this one back 🛑",
+    "dead trade — first stop hit 🚨",
+    "ouch… signal closed on SL 🛑",
+    "not our trade — SL ended it 🚨",
+    "packed it in — we lost 🛑",
 ]
 
 
 def _tp_hype_short(level):
-    return random.choice(_TP_HYPE_SHORT)
+    """Emoji after the word. More o's on higher TPs; rotate phrase style."""
+    global _last_hype_kind
+    lvl = str(level or "TP1").upper()
+    o_map = {"TP1": (2, 3), "TP2": (4, 6), "TP3": (8, 12)}
+    lo, hi = o_map.get(lvl, (2, 4))
+    o = "o" * random.randint(lo, hi)
+
+    kinds = [k for k in _HYPE_KINDS if k != _last_hype_kind] or list(_HYPE_KINDS)
+    kind = random.choice(kinds)
+    _last_hype_kind = kind
+
+    if kind == "boom":
+        word = f"b{o}m" if random.random() < 0.5 else f"B{o.upper()}M"
+        emoji = "🔥"
+    elif kind == "smash":
+        word = f"smash{'h' * min(4, lo)}" if random.random() < 0.5 else f"smashed{'d' * min(3, lo)}"
+        emoji = "✅"
+    elif kind == "yes":
+        word = f"yes{'s' * min(5, hi)}"
+        emoji = "🔥"
+    elif kind == "letsgo":
+        word = f"lets g{'o' * min(5, hi)}"
+        emoji = "🔥"
+    elif kind == "cleaned":
+        word = "cleaned it"
+        emoji = "✅"
+    else:
+        word = "there it is" + ("s" * min(3, lo))
+        emoji = "✅"
+    return f"{word} {emoji}"
 
 
 def _sl_sad_short():
     return random.choice(_SL_SAD_SHORT)
+
+
+def channel_pair(symbol=None):
+    """Short pair for VIP closed cards: XAUUSD / BTCUSD / ETHUSD."""
+    sym = (symbol or SYMBOL).upper()
+    if "XAU" in sym or "GOLD" in sym:
+        return "XAUUSD"
+    if "BTC" in sym:
+        return "BTCUSD"
+    if "ETH" in sym:
+        return "ETHUSD"
+    return sym
+
+
+def channel_closed_win_message(sig, pips):
+    """Winning trade closed card (TP1/TP2 lock or TP3)."""
+    side = sig["side"]
+    pair = channel_pair(sig.get("symbol") or SYMBOL)
+    side_mark = "🟢" if side == "BUY" else "🔴"
+    return (
+        f"🔰 <b>{BRAND_NAME}</b>\n"
+        f"━━━━━━━━━━━━━━━━━━\n\n"
+        f"{side_mark} <b>{pair} · {side}</b>\n\n"
+        f"✅ <b>TRADE CLOSED</b>\n"
+        f"💰 Profit: <b>+{abs(pips):.0f} PIPS</b>\n\n"
+        f"🏆 Another successful trade!\n\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"<b>{BRAND_NAME}</b>"
+    )
 
 
 def owner_event_message(sig, event, price):
@@ -2382,39 +2435,14 @@ def channel_event_message(sig, event, price):
             f"━━━━━━━━━━━━━━━━\n"
             f"<b>{BRAND_NAME}</b>"
         )
-    if event == "TP1_LOCK":
-        return (
-            f"{head}\n\n"
-            f"✅ <b>TP1 CLOSED</b>\n"
-            f"+{pips:.0f} pips\n\n"
-            f"Trade closed\n"
-            f"━━━━━━━━━━━━━━━━\n"
-            f"<b>{BRAND_NAME}</b>"
-        )
+    if event in ("TP1_LOCK", "TP2_LOCK", "TP3"):
+        return channel_closed_win_message(sig, pips)
     if event == "TP2":
         return (
             f"{head}\n\n"
             f"✅ <b>TP2 HIT</b>\n"
             f"+{pips:.0f} pips\n\n"
             f"Still running → TP3\n"
-            f"━━━━━━━━━━━━━━━━\n"
-            f"<b>{BRAND_NAME}</b>"
-        )
-    if event == "TP2_LOCK":
-        return (
-            f"{head}\n\n"
-            f"✅ <b>TP2 CLOSED</b>\n"
-            f"+{pips:.0f} pips\n\n"
-            f"Trade closed\n"
-            f"━━━━━━━━━━━━━━━━\n"
-            f"<b>{BRAND_NAME}</b>"
-        )
-    if event == "TP3":
-        return (
-            f"{head}\n\n"
-            f"🎯🔥 <b>TP3 HIT</b>\n"
-            f"+{pips:.0f} pips\n\n"
-            f"✅ Trade closed\n"
             f"━━━━━━━━━━━━━━━━\n"
             f"<b>{BRAND_NAME}</b>"
         )
@@ -2915,6 +2943,7 @@ def scan(state, allow_entry, allow_reverse=False):
                     f"stronger opposite {a['grade']} {a['side']} "
                     f"(agree {float(a.get('agree') or 0):.0%} vs {float(active.get('agree') or 0):.0%})"
                 ),
+                channel_reason=f"stronger opposite {a['grade']} {a['side']}",
                 outcome="REVERSED",
                 notify_channel=True,
             )
