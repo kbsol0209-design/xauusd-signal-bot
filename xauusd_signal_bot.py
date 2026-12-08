@@ -181,6 +181,11 @@ NOTIFY_SKIPS = False
 HEARTBEAT_MINUTES = float(os.getenv("HEARTBEAT_MINUTES", "0"))  # 0 = no "still online" spam
 # After an SL, wait before the next entry (stops chase/revenge signals).
 COOLDOWN_MINUTES = float(os.getenv("COOLDOWN_MINUTES", "15"))
+# Consecutive losing pips (display pips) → longer pause so we stop chasing a cold tape.
+STREAK_COOLDOWN_PIPS = float(os.getenv("STREAK_COOLDOWN_PIPS", "80"))
+STREAK_COOLDOWN_MINUTES = float(os.getenv("STREAK_COOLDOWN_MINUTES", "45"))
+# Win hype spam guard — only one short "booom" every N seconds (never on SL).
+HYPE_MIN_SECONDS = float(os.getenv("HYPE_MIN_SECONDS", "2700"))  # 45 min
 # Replace open trade only with a stronger OPPOSITE setup (not every contrary signal).
 ALLOW_REVERSE = os.getenv("ALLOW_REVERSE", "1").strip() not in ("0", "false", "False", "no")
 REVERSE_MIN_AGREE_EDGE = float(os.getenv("REVERSE_MIN_AGREE_EDGE", "0.10"))
@@ -347,6 +352,59 @@ def expire_limit_hours():
     return min(EXPIRE_HOURS, max(floor_h, horizon_h * mult))
 
 
+def note_trade_result_for_streak(state, result_pips, outcome):
+    """
+    Track consecutive losing pips. After STREAK_COOLDOWN_PIPS of losses in a row,
+    pause new entries longer so we don't keep firing into a cold market.
+    A win (or flat) resets the streak.
+    """
+    pips = float(result_pips or 0)
+    if pips >= 0:
+        state["loss_streak_pips"] = 0.0
+        state["loss_streak_n"] = 0
+        return False
+
+    streak_pips = float(state.get("loss_streak_pips") or 0.0) + pips
+    streak_n = int(state.get("loss_streak_n") or 0) + 1
+    state["loss_streak_pips"] = streak_pips
+    state["loss_streak_n"] = streak_n
+
+    if STREAK_COOLDOWN_PIPS <= 0:
+        return False
+    if streak_pips > -abs(STREAK_COOLDOWN_PIPS):
+        return False
+
+    until = (
+        pd.Timestamp.now(tz="UTC") + pd.Timedelta(minutes=STREAK_COOLDOWN_MINUTES)
+    ).isoformat()
+    state["cooldown_until"] = until
+    state["streak_cooldown"] = True
+    send(
+        f"⏸ Losing streak cool-down\n"
+        f"{streak_n} losses in a row · {streak_pips:+.0f} pips "
+        f"(limit −{STREAK_COOLDOWN_PIPS:.0f})\n"
+        f"Last outcome: {outcome}\n"
+        f"No new signals for ~{STREAK_COOLDOWN_MINUTES:.0f} min — "
+        f"letting the tape settle.\n"
+        f"Resumes after {until[:16]} UTC"
+    )
+    # Reset counter so one cool-down does not stack forever on the next SL.
+    state["loss_streak_pips"] = 0.0
+    state["loss_streak_n"] = 0
+    return True
+
+
+def apply_post_close_cooldown(state, outcome, result_pips):
+    """Normal SL cooldown, or longer streak pause if losses piled up."""
+    if note_trade_result_for_streak(state, result_pips, outcome):
+        return
+    mins = 5 if outcome in ("TP2", "TP3", "TP2_LOCK", "TP1_LOCK") else COOLDOWN_MINUTES
+    state["cooldown_until"] = (
+        pd.Timestamp.now(tz="UTC") + pd.Timedelta(minutes=mins)
+    ).isoformat()
+    state["streak_cooldown"] = False
+
+
 def cancel_active_trade(state, reason, outcome="CANCELLED", notify_channel=False, channel_reason=None):
     """Stop monitoring an open signal (symbol/TF switch / reverse). Tell Telegram + journal."""
     sig = state.get("active")
@@ -408,6 +466,11 @@ def cancel_active_trade(state, reason, outcome="CANCELLED", notify_channel=False
         extras=snap,
     )
     autotrade.record_realized_pnl(gained, source=outcome or reason)
+    # Reverse = normal post-close cool-down rules. Plain cancel only feeds the streak.
+    if outcome == "REVERSED":
+        apply_post_close_cooldown(state, outcome, pips)
+    else:
+        note_trade_result_for_streak(state, pips, outcome)
     closed = dict(sig)
     state["active"] = None
     log.info("Cancelled active %s %s (%s)", sig["side"], sym, reason)
@@ -2103,18 +2166,14 @@ def send_event_alert(sig, event, price):
     # Silent internal trail — never announce LOCK / "move your SL".
     if event in ("LOCK", "LOCK2"):
         return
-    # Mid-trade TP hits get hype (emoji after text). Closing cards skip a second smash.
+    # Wins only: rare short hype (never on SL / losses). Closing cards skip a second smash.
     if event in ("TP1", "TP2", "TP3"):
         hype = _tp_hype_short(event)
-        send_to(CHAT_ID, hype)
-        if CHANNEL_ID:
-            send_to(CHANNEL_ID, hype)
-    elif event == "SL":
-        sad = _sl_sad_short()
-        send_to(CHAT_ID, sad)
-        if CHANNEL_ID:
-            send_to(CHANNEL_ID, sad)
-    # TP1_LOCK / TP2_LOCK: closed card only (hype already sent on TP1/TP2).
+        if hype:
+            send_to(CHAT_ID, hype)
+            if CHANNEL_ID:
+                send_to(CHANNEL_ID, hype)
+    # TP1_LOCK / TP2_LOCK / SL: detail card only — no sad hype on losses.
     send_to(CHAT_ID, owner_event_message(sig, event, price))
     if CHANNEL_ID:
         send_to(CHANNEL_ID, channel_event_message(sig, event, price), parse_mode="HTML")
@@ -2272,22 +2331,19 @@ def channel_signal_message(sig):
 # Rotate phrase style so we don't spam the same boom every time.
 _HYPE_KINDS = ("boom", "smash", "yes", "letsgo", "cleaned", "there")
 _last_hype_kind = None
-
-_SL_SAD_SHORT = [
-    "we lost this one… 🚨",
-    "stopped out — painful L 🛑",
-    "SL took us — sad day 🚨",
-    "cut — we give this one back 🛑",
-    "dead trade — first stop hit 🚨",
-    "ouch… signal closed on SL 🛑",
-    "not our trade — SL ended it 🚨",
-    "packed it in — we lost 🛑",
-]
+_last_hype_at = 0.0  # epoch seconds — rate-limit win hype
 
 
 def _tp_hype_short(level):
-    """Emoji after the word. More o's on higher TPs; rotate phrase style."""
-    global _last_hype_kind
+    """
+    Win-only short hype. Emoji after the word. More o's on higher TPs.
+    Returns None when cooling (HYPE_MIN_SECONDS) so we only hype once in a while.
+    """
+    global _last_hype_kind, _last_hype_at
+    now = time.time()
+    if HYPE_MIN_SECONDS > 0 and (now - _last_hype_at) < HYPE_MIN_SECONDS:
+        return None
+
     lvl = str(level or "TP1").upper()
     o_map = {"TP1": (2, 3), "TP2": (4, 6), "TP3": (8, 12)}
     lo, hi = o_map.get(lvl, (2, 4))
@@ -2315,11 +2371,8 @@ def _tp_hype_short(level):
     else:
         word = "there it is" + ("s" * min(3, lo))
         emoji = "✅"
+    _last_hype_at = now
     return f"{word} {emoji}"
-
-
-def _sl_sad_short():
-    return random.choice(_SL_SAD_SHORT)
 
 
 def channel_pair(symbol=None):
@@ -2425,31 +2478,33 @@ def channel_event_message(sig, event, price):
     side, sym = sig["side"], sig.get("symbol") or SYMBOL
     pips = pips_between(side, sig["entry"], price, sym)
     label = pretty_symbol(sym)
-    head = f"🔰 <b>{BRAND_NAME}</b>\n{side} {label}"
     if event == "TP1":
         return (
-            f"{head}\n\n"
+            f"✅✅ <b>TAKE PROFIT HIT!</b> ✅✅\n"
+            f"{side} {label}\n\n"
             f"✅ <b>TP1 HIT</b>\n"
-            f"+{pips:.0f} pips\n\n"
+            f"+{abs(pips):.0f} pips\n\n"
             f"Still running → TP2 / TP3\n"
+            f"━━━━━━━━━━━━━━━━\n"
+            f"<b>{BRAND_NAME}</b>"
+        )
+    if event == "TP2":
+        return (
+            f"✅✅ <b>TAKE PROFIT HIT!</b> ✅✅\n"
+            f"{side} {label}\n\n"
+            f"✅ <b>TP2 HIT</b>\n"
+            f"+{abs(pips):.0f} pips\n\n"
+            f"Still running → TP3\n"
             f"━━━━━━━━━━━━━━━━\n"
             f"<b>{BRAND_NAME}</b>"
         )
     if event in ("TP1_LOCK", "TP2_LOCK", "TP3"):
         return channel_closed_win_message(sig, pips)
-    if event == "TP2":
-        return (
-            f"{head}\n\n"
-            f"✅ <b>TP2 HIT</b>\n"
-            f"+{pips:.0f} pips\n\n"
-            f"Still running → TP3\n"
-            f"━━━━━━━━━━━━━━━━\n"
-            f"<b>{BRAND_NAME}</b>"
-        )
     if event == "SL":
+        # Emojis first (unlike win hype, which keeps emoji after the word).
         return (
-            f"{head}\n\n"
-            f"🚨🛑 <b>STOP LOSS — SIGNAL CLOSED</b>\n"
+            f"🚨🛑 <b>STOP LOSS HIT</b>\n"
+            f"<b>SIGNAL CLOSED</b>\n"
             f"{pips:+.0f} pips\n\n"
             f"Trade closed\n"
             f"━━━━━━━━━━━━━━━━\n"
@@ -2457,15 +2512,15 @@ def channel_event_message(sig, event, price):
         )
     if event == "EXPIRED":
         return (
-            f"{head}\n\n"
             f"⏱ Timed out — no TP3 / SL in time\n"
+            f"{side} {label}\n"
             f"{pips:+.0f} pips\n\n"
             f"Signal closed\n"
             f"━━━━━━━━━━━━━━━━\n"
             f"<b>{BRAND_NAME}</b>"
         )
     return (
-        f"{head}\n\n"
+        f"🔰 <b>{BRAND_NAME}</b>\n{side} {label}\n\n"
         f"📊 {event}\n"
         f"{pips:+.0f} pips\n"
         f"━━━━━━━━━━━━━━━━\n"
@@ -2777,10 +2832,11 @@ def step(state):
                 extras=excursion_snapshot(sig, exit_px),
             )
             autotrade.record_realized_pnl(realized, source=outcome)
-            mins = 5 if outcome in ("TP2", "TP3", "TP2_LOCK", "TP1_LOCK") else COOLDOWN_MINUTES
-            state["cooldown_until"] = (
-                pd.Timestamp.now(tz="UTC") + pd.Timedelta(minutes=mins)
-            ).isoformat()
+            result_pips = points_to_pips(
+                points_between(sig["side"], sig["entry"], exit_px),
+                sig.get("symbol") or SYMBOL,
+            )
+            apply_post_close_cooldown(state, outcome, result_pips)
             state["active"] = None
             maybe_tune_from_journal()
         save_state(state)
