@@ -309,6 +309,8 @@ def choice_menu():
         "/trades — last sent trades\n"
         "/auto on|off — place/close XM/MT5 orders (needs MT5)\n"
         "/autostatus — auto-trade caps + kill switch\n"
+        "/pnl — today + all-time profit/loss\n"
+        "/resetdaily — zero today's P/L (all-time kept)\n"
         "/backtest — last backtest result\n"
         "/help"
     )
@@ -388,7 +390,10 @@ def cancel_active_trade(state, reason, outcome="CANCELLED", notify_channel=False
         )
         if closed_at.get("ok") and closed_at.get("price"):
             mark = float(closed_at["price"])
-            gained = pnl_usd(sig["entry"], mark, sig["side"], lot_of(sig), sym)
+            if closed_at.get("pnl") is not None:
+                gained = float(closed_at["pnl"])
+            else:
+                gained = pnl_usd(sig["entry"], mark, sig["side"], lot_of(sig), sym)
             pips = pips_between(sig["side"], sig["entry"], mark, sym)
         elif not closed_at.get("ok") and not closed_at.get("skipped"):
             send(f"Auto-close failed: {closed_at.get('error')}")
@@ -401,6 +406,7 @@ def cancel_active_trade(state, reason, outcome="CANCELLED", notify_channel=False
         gained,
         extras=snap,
     )
+    autotrade.record_realized_pnl(gained, source=outcome or reason)
     closed = dict(sig)
     state["active"] = None
     log.info("Cancelled active %s %s (%s)", sig["side"], sym, reason)
@@ -2539,12 +2545,21 @@ def poll_telegram_commands(state):
                 autotrade.status_text()
                 + f"\nMT5 connected: {'yes' if HAVE_MT5 else 'NO — run bot next to XM MT5'}"
             )
+        elif cmd in ("/pnl", "/profit", "/pl"):
+            send(autotrade.pnl_text())
+        elif cmd in ("/resetdaily", "/pnlreset", "/resetday"):
+            autotrade.reset_daily()
+            send("Today's P/L reset to zero.\nAll-time is unchanged.\n\n" + autotrade.pnl_text())
+        elif cmd in ("/resetallpnl", "/pnlresetall"):
+            # Explicit command — wipes lifetime book too.
+            autotrade.reset_all()
+            send("Daily + all-time P/L wiped.\n\n" + autotrade.pnl_text())
         elif cmd == "/auto":
             parts = text.split()
             if len(parts) < 2 or parts[1].lower() not in ("on", "off", "1", "0", "status"):
                 send(
                     "Usage:\n/auto on  — enable MT5 order placement\n"
-                    "/auto off — signals only\n/autostatus\n\n"
+                    "/auto off — signals only\n/autostatus · /pnl · /resetdaily\n\n"
                     + autotrade.status_text()
                 )
             elif parts[1].lower() in ("status",):
@@ -2712,22 +2727,28 @@ def step(state):
         if sig["status"] == "closed":
             outcome = "EXPIRED" if sig.get("exit_reason") == "EXPIRED" else outcome_of(sig)
             exit_px = float(sig["exit"])
+            realized = pnl_usd(
+                sig["entry"], exit_px, sig["side"], lot_of(sig), sig.get("symbol") or SYMBOL
+            )
             if sig.get("mt5_ticket") and outcome not in ("EXPIRED",):
                 # Ensure broker position is flat if price logic closed the signal.
                 if autotrade.is_enabled() and HAVE_MT5:
-                    autotrade.close_position(
+                    closed_at = autotrade.close_position(
                         mt5,
                         symbol=sig.get("symbol") or SYMBOL,
                         ticket=sig.get("mt5_ticket"),
                         reason=outcome,
                     )
+                    if closed_at.get("ok") and closed_at.get("pnl") is not None:
+                        realized = float(closed_at["pnl"])
             JOURNAL.close_trade(
                 sig.get("id"),
                 outcome,
                 points_between(sig["side"], sig["entry"], exit_px),
-                pnl_usd(sig["entry"], exit_px, sig["side"], lot_of(sig), sig.get("symbol") or SYMBOL),
+                realized,
                 extras=excursion_snapshot(sig, exit_px),
             )
+            autotrade.record_realized_pnl(realized, source=outcome)
             mins = 5 if outcome in ("TP2", "TP3", "TP2_LOCK", "TP1_LOCK") else COOLDOWN_MINUTES
             state["cooldown_until"] = (
                 pd.Timestamp.now(tz="UTC") + pd.Timedelta(minutes=mins)
@@ -2932,6 +2953,11 @@ def main():
     except Exception as exc:
         log.error("Journal connect failed (%s): %s", JOURNAL.describe(), exc)
         journal_note = f"{JOURNAL.describe()} — NOT CONNECTED, check DATABASE_URL"
+    autotrade.bind_persist(JOURNAL.set_state)
+    try:
+        autotrade.load_books(JOURNAL.get_state(autotrade.PNL_STATE_KEY))
+    except Exception as exc:
+        log.warning("P/L books load failed: %s", exc)
     load_kronos()
     state = load_state()
     if state.get("symbol"):

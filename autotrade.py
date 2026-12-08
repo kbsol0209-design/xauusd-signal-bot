@@ -3,26 +3,61 @@ MT5 auto-execution helpers for the signal bot.
 
 Disabled unless AUTO_TRADE=1 (or toggled on via Telegram /auto on).
 Places market orders with broker SL + final TP; never runs without MetaTrader.
+
+Also keeps daily + all-time realized P/L (signals and auto-trades).
+Daily counters auto-roll at midnight local; /resetdaily zeros today only.
 """
 from __future__ import annotations
 
+import json
 import logging
 import math
 import os
-from datetime import date
+from datetime import date, datetime, timezone
 
 log = logging.getLogger("signal-bot.autotrade")
 
 AUTO_TRADE_ENV = os.getenv("AUTO_TRADE", "0").strip() not in ("0", "false", "False", "no")
 AUTO_TRADE_MAX_LOT = float(os.getenv("AUTO_TRADE_MAX_LOT", "0.05"))
 AUTO_TRADE_MAX_DAILY_LOSS_USD = float(os.getenv("AUTO_TRADE_MAX_DAILY_LOSS_USD", "50"))
+# 0 = no daily profit stop. >0 stops new entries after today's net hits this.
+AUTO_TRADE_MAX_DAILY_PROFIT_USD = float(os.getenv("AUTO_TRADE_MAX_DAILY_PROFIT_USD", "0"))
 AUTO_TRADE_MAGIC = int(os.getenv("AUTO_TRADE_MAGIC", "20261207"))
 AUTO_TRADE_DEVIATION = int(os.getenv("AUTO_TRADE_DEVIATION", "30"))
 AUTO_TRADE_COMMENT = os.getenv("AUTO_TRADE_COMMENT", "VIP-ET").strip() or "VIP-ET"
+PNL_STATE_KEY = os.getenv("PNL_STATE_KEY", "pnl:main")
 
 # Runtime toggle (Telegram /auto on|off). None = follow AUTO_TRADE env.
 _runtime_enabled = None
-_daily_pnl = {"day": None, "usd": 0.0}
+_persist_fn = None  # set by bot → JOURNAL.set_state
+
+_books = {
+    "daily": {
+        "day": None,
+        "net": 0.0,
+        "profit": 0.0,  # sum of winning closes
+        "loss": 0.0,  # sum of losing closes (negative total)
+        "trades": 0,
+        "wins": 0,
+        "losses": 0,
+        "reset_at": None,
+    },
+    "all": {
+        "net": 0.0,
+        "profit": 0.0,
+        "loss": 0.0,
+        "trades": 0,
+        "wins": 0,
+        "losses": 0,
+        "since": None,
+    },
+}
+
+
+def bind_persist(save_fn):
+    """save_fn(key, json_str) — usually JOURNAL.set_state."""
+    global _persist_fn
+    _persist_fn = save_fn
 
 
 def is_enabled():
@@ -37,34 +72,184 @@ def set_enabled(on: bool):
     return is_enabled()
 
 
-def status_text():
-    src = "telegram" if _runtime_enabled is not None else "env"
-    return (
-        f"Auto-trade: {'ON' if is_enabled() else 'OFF'} ({src})\n"
-        f"Max lot {AUTO_TRADE_MAX_LOT:.2f} · daily loss cap ${AUTO_TRADE_MAX_DAILY_LOSS_USD:.0f}\n"
-        f"Magic {AUTO_TRADE_MAGIC} · comment {AUTO_TRADE_COMMENT}\n"
-        f"Today realized (bot-tracked): ${_daily_pnl['usd']:+.2f}"
-    )
-
-
 def _today():
     return date.today().isoformat()
 
 
-def record_realized_pnl(usd: float):
+def _now_iso():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _empty_daily(day=None):
+    return {
+        "day": day or _today(),
+        "net": 0.0,
+        "profit": 0.0,
+        "loss": 0.0,
+        "trades": 0,
+        "wins": 0,
+        "losses": 0,
+        "reset_at": _now_iso(),
+    }
+
+
+def _roll_daily_if_needed():
     day = _today()
-    if _daily_pnl["day"] != day:
-        _daily_pnl["day"] = day
-        _daily_pnl["usd"] = 0.0
-    _daily_pnl["usd"] += float(usd or 0.0)
+    if _books["daily"].get("day") != day:
+        _books["daily"] = _empty_daily(day)
+        _save_books()
+
+
+def _save_books():
+    if not _persist_fn:
+        return
+    try:
+        _persist_fn(PNL_STATE_KEY, json.dumps(_books))
+    except Exception as exc:
+        log.warning("Could not persist P/L books: %s", exc)
+
+
+def load_books(raw):
+    """Restore from JOURNAL.get_state(PNL_STATE_KEY)."""
+    global _books
+    if not raw:
+        _books["daily"] = _empty_daily()
+        if not _books["all"].get("since"):
+            _books["all"]["since"] = _now_iso()
+        return
+    try:
+        data = json.loads(raw) if isinstance(raw, str) else raw
+    except (TypeError, json.JSONDecodeError):
+        return
+    if isinstance(data, dict):
+        if isinstance(data.get("daily"), dict):
+            _books["daily"].update(data["daily"])
+        if isinstance(data.get("all"), dict):
+            _books["all"].update(data["all"])
+    _roll_daily_if_needed()
+
+
+def record_realized_pnl(usd: float, source="close"):
+    """Add a closed trade's $ result to daily + all-time books."""
+    _roll_daily_if_needed()
+    usd = float(usd or 0.0)
+    for book in (_books["daily"], _books["all"]):
+        book["net"] = float(book.get("net") or 0.0) + usd
+        book["trades"] = int(book.get("trades") or 0) + 1
+        if usd > 0:
+            book["profit"] = float(book.get("profit") or 0.0) + usd
+            book["wins"] = int(book.get("wins") or 0) + 1
+        elif usd < 0:
+            book["loss"] = float(book.get("loss") or 0.0) + usd
+            book["losses"] = int(book.get("losses") or 0) + 1
+    if not _books["all"].get("since"):
+        _books["all"]["since"] = _now_iso()
+    _save_books()
+    log.info(
+        "P/L %s %+.2f → day net %+.2f · all %+.2f",
+        source,
+        usd,
+        _books["daily"]["net"],
+        _books["all"]["net"],
+    )
+
+
+def reset_daily():
+    """Zero today's counters only. All-time is untouched."""
+    _books["daily"] = _empty_daily()
+    _save_books()
+    return _books["daily"]
+
+
+def reset_all():
+    """Zero daily + all-time (manual wipe)."""
+    _books["daily"] = _empty_daily()
+    _books["all"] = {
+        "net": 0.0,
+        "profit": 0.0,
+        "loss": 0.0,
+        "trades": 0,
+        "wins": 0,
+        "losses": 0,
+        "since": _now_iso(),
+    }
+    _save_books()
+    return _books
+
+
+def daily_net():
+    _roll_daily_if_needed()
+    return float(_books["daily"].get("net") or 0.0)
 
 
 def daily_loss_blocked():
-    day = _today()
-    if _daily_pnl["day"] != day:
-        _daily_pnl["day"] = day
-        _daily_pnl["usd"] = 0.0
-    return _daily_pnl["usd"] <= -abs(AUTO_TRADE_MAX_DAILY_LOSS_USD)
+    return daily_net() <= -abs(AUTO_TRADE_MAX_DAILY_LOSS_USD)
+
+
+def daily_profit_blocked():
+    if AUTO_TRADE_MAX_DAILY_PROFIT_USD <= 0:
+        return False
+    return daily_net() >= abs(AUTO_TRADE_MAX_DAILY_PROFIT_USD)
+
+
+def entry_blocked_reason():
+    """None if new auto entries are allowed; else a short reason."""
+    if daily_loss_blocked():
+        return f"daily loss cap hit (${AUTO_TRADE_MAX_DAILY_LOSS_USD:.0f})"
+    if daily_profit_blocked():
+        return f"daily profit target hit (${AUTO_TRADE_MAX_DAILY_PROFIT_USD:.0f})"
+    return None
+
+
+def _fmt_book(label, book):
+    trades = int(book.get("trades") or 0)
+    wins = int(book.get("wins") or 0)
+    losses = int(book.get("losses") or 0)
+    wr = (100.0 * wins / trades) if trades else 0.0
+    lines = [
+        f"{label}",
+        f"  Net {float(book.get('net') or 0):+.2f}  ·  "
+        f"profit {float(book.get('profit') or 0):+.2f}  ·  "
+        f"loss {float(book.get('loss') or 0):+.2f}",
+        f"  Trades {trades} ({wins}W / {losses}L) · win {wr:.0f}%",
+    ]
+    return "\n".join(lines)
+
+
+def pnl_text():
+    _roll_daily_if_needed()
+    d = _books["daily"]
+    a = _books["all"]
+    profit_cap = (
+        f"${AUTO_TRADE_MAX_DAILY_PROFIT_USD:.0f}"
+        if AUTO_TRADE_MAX_DAILY_PROFIT_USD > 0
+        else "off"
+    )
+    return (
+        f"P/L tracker\n"
+        f"Day {d.get('day')} (resets at midnight · /resetdaily anytime)\n"
+        f"{_fmt_book('Today', d)}\n"
+        f"{_fmt_book('All-time', a)}\n"
+        f"Caps: loss ${AUTO_TRADE_MAX_DAILY_LOSS_USD:.0f} · profit target {profit_cap}\n"
+        f"All-time since: {str(a.get('since') or '—')[:19]}"
+    )
+
+
+def status_text():
+    src = "telegram" if _runtime_enabled is not None else "env"
+    block = entry_blocked_reason()
+    block_line = f"\nEntries blocked: {block}" if block else ""
+    return (
+        f"Auto-trade: {'ON' if is_enabled() else 'OFF'} ({src})\n"
+        f"Max lot {AUTO_TRADE_MAX_LOT:.2f} · "
+        f"daily loss ${AUTO_TRADE_MAX_DAILY_LOSS_USD:.0f} · "
+        f"daily profit target "
+        f"{('$' + str(int(AUTO_TRADE_MAX_DAILY_PROFIT_USD))) if AUTO_TRADE_MAX_DAILY_PROFIT_USD > 0 else 'off'}\n"
+        f"Magic {AUTO_TRADE_MAGIC} · comment {AUTO_TRADE_COMMENT}\n"
+        f"Today net: ${daily_net():+.2f} · all-time ${float(_books['all'].get('net') or 0):+.2f}"
+        f"{block_line}\n"
+        f"Details: /pnl · reset today: /resetdaily"
+    )
 
 
 def _round_lot(lot, info):
@@ -151,11 +336,9 @@ def open_market(mt5, *, symbol, side, lot, sl, tp, digests=None):
     """
     if not is_enabled():
         return {"ok": False, "skipped": True, "error": "auto-trade off"}
-    if daily_loss_blocked():
-        return {
-            "ok": False,
-            "error": f"daily loss cap hit (${AUTO_TRADE_MAX_DAILY_LOSS_USD:.0f})",
-        }
+    blocked = entry_blocked_reason()
+    if blocked:
+        return {"ok": False, "error": blocked}
     if mt5 is None:
         return {"ok": False, "error": "MetaTrader5 module missing"}
 
@@ -289,7 +472,6 @@ def close_position(mt5, *, symbol, ticket=None, reason=""):
     if result.retcode != mt5.TRADE_RETCODE_DONE:
         return {"ok": False, "error": f"retcode {result.retcode}: {result.comment}"}
     pnl = float(getattr(pos, "profit", 0) or 0)
-    record_realized_pnl(pnl)
     log.info("AUTO CLOSE ticket=%s reason=%s pnl≈%.2f", pos.ticket, reason, pnl)
     return {
         "ok": True,
