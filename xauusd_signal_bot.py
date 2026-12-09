@@ -2011,21 +2011,36 @@ def open_signal_stats_block(sig):
         c2 = 100.0
 
     next_tp = "TP3" if sig.get("tp2_hit") else ("TP2" if sig.get("tp1_hit") else "TP1")
+    grade = sig.get("grade") or "—"
+    grade_icon = {"GUARANTEED": "🏆", "SAFE": "🟢", "RISKY": "🟡"}.get(grade, "📍")
+    side_icon = "🟢" if side == "BUY" else "🔴"
+    float_icon = "💰" if float_usd >= 0 else "💸"
     return (
-        f"Open signal (live)\n"
-        f"{side} {pretty_symbol(sym)} · {sig.get('grade') or '—'} · M{SIGNAL_TF_MIN}\n"
-        f"Entry:  {fmt(entry)}\n"
-        f"Now:    {fmt(now_px)}  ({float_pips:+.0f} pips · {money(float_usd)} @ {lot:.2f})\n"
-        f"SL:     {fmt(sl)}\n"
-        f"TP1:    {fmt(tp1)}  · chance ~{c1:.0f}%\n"
-        f"TP2:    {fmt(tp2)}  · chance ~{c2:.0f}%\n"
-        f"TP3:    {fmt(tp3)}  · chance ~{c3:.0f}%\n"
-        f"Next target: {next_tp} · open {age_m:.0f} min\n"
+        f"📍 Open signal (live)\n"
+        f"{side_icon} {side} {pretty_symbol(sym)} · {grade_icon} {grade} · M{SIGNAL_TF_MIN}\n"
+        f"Entry  {fmt(entry)}\n"
+        f"Now    {fmt(now_px)}  ({float_pips:+.0f} pips · {float_icon} {money(float_usd)} @ {lot:.2f})\n"
+        f"🛑 SL   {fmt(sl)}\n"
+        f"🎯 TP1  {fmt(tp1)}  · ~{c1:.0f}%\n"
+        f"🎯 TP2  {fmt(tp2)}  · ~{c2:.0f}%\n"
+        f"🎯 TP3  {fmt(tp3)}  · ~{c3:.0f}%\n"
+        f"Next → {next_tp} · open {age_m:.0f} min\n"
         f"(Chance = distance score vs SL, not a promise.)\n\n"
     )
 
 
 STATS_SESSION_KEY = f"stats_session:{BOT_INSTANCE}"
+
+
+def journal_symbol_clause(alias=""):
+    """
+    SQL fragment + params for matching the active symbol in the journal.
+    Gold is stored as XAUUSD or GOLD depending on broker — match both.
+    """
+    col = f"{alias}symbol" if alias else "symbol"
+    if is_gold():
+        return f"{col} IN (%s, %s)", ("XAUUSD", "GOLD")
+    return f"{col}=%s", (SYMBOL,)
 
 
 def get_stats_session_cleared_at():
@@ -2058,76 +2073,96 @@ def stats_text(state=None, all_time=False):
     if state and state.get("active"):
         open_block = open_signal_stats_block(state.get("active"))
 
+    sym_sql, sym_params = journal_symbol_clause()
     if all_time:
         trades = JOURNAL.fetch_df(
-            "SELECT * FROM trades WHERE symbol=%s AND outcome IS NOT NULL "
+            f"SELECT * FROM trades WHERE {sym_sql} AND outcome IS NOT NULL "
             "AND outcome <> 'open'",
-            (SYMBOL,),
+            sym_params,
         )
         scans = JOURNAL.fetch_df(
-            "SELECT * FROM scans WHERE source='live' AND symbol=%s",
-            (SYMBOL,),
+            f"SELECT * FROM scans WHERE source='live' AND {sym_sql}",
+            sym_params,
         )
         header = (
-            f"{SYMBOL} — ALL-TIME stats ({JOURNAL.describe()})\n"
-            f"This page is never cleared by /clearstats.\n"
-            f"Session page: /stats · clear session: /clearstats"
+            f"📈 {pretty_symbol(SYMBOL)} — ALL-TIME stats\n"
+            f"🗄 {JOURNAL.describe()}\n"
+            f"🔒 Never cleared by /clearstats\n"
+            f"📎 /stats = session · /clearstats = reset session"
         )
     else:
         cleared = get_stats_session_cleared_at()
         if cleared:
             since = pd.Timestamp(cleared)
-            since_label = f"since clear {str(cleared)[:16]} UTC"
+            since_label = f"🕒 since clear {str(cleared)[:16]} UTC"
         else:
             # Never cleared yet — show everything until they start a session.
             since = None
-            since_label = "no clear yet (same as all data until /clearstats)"
+            since_label = "🕒 no clear yet (full history until /clearstats)"
         if since is not None:
             trades = JOURNAL.fetch_df(
-                "SELECT * FROM trades WHERE symbol=%s AND outcome IS NOT NULL "
+                f"SELECT * FROM trades WHERE {sym_sql} AND outcome IS NOT NULL "
                 "AND outcome <> 'open' AND opened_at >= %s",
-                (SYMBOL, since),
+                sym_params + (since,),
             )
             scans = JOURNAL.fetch_df(
-                "SELECT * FROM scans WHERE source='live' AND symbol=%s AND start_at >= %s",
-                (SYMBOL, since),
+                f"SELECT * FROM scans WHERE source='live' AND {sym_sql} AND start_at >= %s",
+                sym_params + (since,),
             )
         else:
             trades = JOURNAL.fetch_df(
-                "SELECT * FROM trades WHERE symbol=%s AND outcome IS NOT NULL "
+                f"SELECT * FROM trades WHERE {sym_sql} AND outcome IS NOT NULL "
                 "AND outcome <> 'open'",
-                (SYMBOL,),
+                sym_params,
             )
             scans = JOURNAL.fetch_df(
-                "SELECT * FROM scans WHERE source='live' AND symbol=%s",
-                (SYMBOL,),
+                f"SELECT * FROM scans WHERE source='live' AND {sym_sql}",
+                sym_params,
             )
         header = (
-            f"{SYMBOL} — SESSION stats ({JOURNAL.describe()})\n"
+            f"📊 {pretty_symbol(SYMBOL)} — SESSION stats\n"
+            f"🗄 {JOURNAL.describe()}\n"
             f"{since_label}\n"
-            f"Clearable with /clearstats · full history: /statsall"
+            f"🧹 /clearstats · 📈 /statsall = all-time"
+        )
+
+    legend = ""
+    if is_gold() and GOLD_SCORE_GRADING:
+        legend = (
+            "\n\n"
+            "🧠 Gold score grades\n"
+            "🏆 GUARANTEED  score ≥4  (90%+ agree + streak 2–3)\n"
+            "🟢 SAFE        score ≥2\n"
+            "🟡 RISKY       score ≥0  "
+            f"{'ON' if GOLD_SEND_RISKY else 'off — withheld'}\n"
+            "⏭ SKIP        below threshold — not sent"
         )
 
     return (
         header
+        + legend
         + "\n\n"
         + open_block
         + summarize_trades(trades)
         + "\n\n"
-        + summarize_scans(scans, "Every scan incl. skipped (what would have happened):")
+        + summarize_scans(scans, "Every scan incl. skipped (shadow outcomes)")
     )
 
 
 def agree_report_text(days=14):
     since = pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=days)
+    sym_sql, sym_params = journal_symbol_clause()
     scans = JOURNAL.fetch_df(
-        "SELECT agree, result_pts, outcome FROM scans "
-        "WHERE source='live' AND symbol=%s AND start_at >= %s "
+        f"SELECT agree, result_pts, outcome FROM scans "
+        f"WHERE source='live' AND {sym_sql} AND start_at >= %s "
         "AND outcome IS NOT NULL AND outcome <> 'UNRESOLVED'",
-        (SYMBOL, since),
+        sym_params + (since,),
     )
     if scans is None or scans.empty:
-        return f"{SYMBOL} agree bands — no resolved scans yet ({JOURNAL.describe()})."
+        return (
+            f"🎯 {pretty_symbol(SYMBOL)} agree bands — no resolved scans yet "
+            f"({JOURNAL.describe()})."
+        )
     scans = scans.copy()
     scans["result_pts"] = scans["result_pts"].astype(float)
     # Display pips for gold
@@ -2137,10 +2172,12 @@ def agree_report_text(days=14):
         scans["pips"] = scans["result_pts"]
     bins = [0, 0.6, 0.75, 0.9, 1.01]
     labels = ["<60%", "60-75%", "75-90%", "90%+"]
+    icons = {"<60%": "🔴", "60-75%": "🟠", "75-90%": "🟡", "90%+": "🟢"}
     scans["band"] = pd.cut(scans["agree"].astype(float), bins=bins, labels=labels, right=False)
     lines = [
-        f"{SYMBOL} — agree bands · last {days}d ({JOURNAL.describe()})",
-        "Shadow outcomes (sent + skipped). Not all were Telegram signals.",
+        f"🎯 {pretty_symbol(SYMBOL)} — agree bands · last {days}d",
+        f"🗄 {JOURNAL.describe()}",
+        "Shadow outcomes (sent + skipped).",
         "",
     ]
     for label in labels:
@@ -2148,31 +2185,39 @@ def agree_report_text(days=14):
         if part.empty:
             continue
         wr = 100.0 * (part["pips"] > 0).mean()
+        wr_icon = "🔥" if wr >= 65 else ("✅" if wr >= 50 else ("⚠️" if wr >= 40 else "❌"))
         lines.append(
-            f"{label}: {len(part)} | win {wr:.0f}% | avg {part['pips'].mean():+.0f} pips"
+            f"{icons.get(label, '•')} {label}: {len(part)}  "
+            f"{wr_icon} {wr:.0f}% WR  avg {part['pips'].mean():+.0f} pips"
         )
-    lines.append("")
-    lines.append("Tip: use this to tune which bands we push vs size-down.")
+    if is_gold() and GOLD_SCORE_GRADING:
+        lines.append("")
+        lines.append("🧠 Live gold grading prefers 🟢 90%+ with streak 2–3.")
     return "\n".join(lines)
 
 
 def nearmiss_report_text(limit=15):
+    sym_sql, sym_params = journal_symbol_clause()
     rows = JOURNAL.safe(
-        """
+        f"""
         SELECT opened_at, side, grade, outcome, entry, exit_price,
                mfe_pips, mae_pips, peak_pips_to_tp1, pips_from_tp1, result_usd, result_pts
         FROM trades
-        WHERE symbol=%s AND outcome IN ('SL','EXPIRED','CANCELLED','REVERSED')
+        WHERE {sym_sql} AND outcome IN ('SL','EXPIRED','CANCELLED','REVERSED')
         ORDER BY opened_at DESC
         LIMIT %s
         """,
-        (SYMBOL, limit),
+        sym_params + (limit,),
         fetch=True,
     )
     if not rows:
-        return f"{SYMBOL} near-misses — no SL/expired rows yet ({JOURNAL.describe()})."
+        return (
+            f"🔍 {pretty_symbol(SYMBOL)} near-misses — no SL/expired rows yet "
+            f"({JOURNAL.describe()})."
+        )
     lines = [
-        f"{SYMBOL} — SL / near-misses ({JOURNAL.describe()})",
+        f"🔍 {pretty_symbol(SYMBOL)} — SL / near-misses",
+        f"🗄 {JOURNAL.describe()}",
         "How close we got to TP1 before dying.",
         "",
     ]
@@ -2183,13 +2228,15 @@ def nearmiss_report_text(limit=15):
         mae = r.get("mae_pips")
         usd = r.get("result_usd")
         when = str(r.get("opened_at") or "")[:16]
+        grade = r.get("grade") or "—"
+        grade_icon = {"GUARANTEED": "🏆", "SAFE": "🟢", "RISKY": "🟡"}.get(grade, "•")
         peak_s = f"{float(peak):.0f}" if peak is not None else "?"
         short_s = f"{float(short):.0f}" if short is not None else "?"
         mfe_s = f"{float(mfe):.0f}" if mfe is not None else "?"
         mae_s = f"{float(mae):.0f}" if mae is not None else "?"
         usd_s = money(float(usd)) if usd is not None else "—"
         lines.append(
-            f"{when} {r.get('side')} {r.get('grade') or '—'} → {r.get('outcome')}\n"
+            f"🛑 {when} {r.get('side')} {grade_icon} {grade} → {r.get('outcome')}\n"
             f"  peak {peak_s} pips from TP1 · closed {short_s} short · "
             f"MFE {mfe_s} / MAE {mae_s} · {usd_s}"
         )
@@ -2197,21 +2244,29 @@ def nearmiss_report_text(limit=15):
 
 
 def trades_report_text(limit=12):
+    sym_sql, sym_params = journal_symbol_clause()
     rows = JOURNAL.safe(
-        """
+        f"""
         SELECT opened_at, side, grade, outcome, result_pts, result_usd,
                mfe_pips, peak_pips_to_tp1, agree, lot
         FROM trades
-        WHERE symbol=%s AND outcome IS NOT NULL AND outcome <> 'open'
+        WHERE {sym_sql} AND outcome IS NOT NULL AND outcome <> 'open'
         ORDER BY opened_at DESC
         LIMIT %s
         """,
-        (SYMBOL, limit),
+        sym_params + (limit,),
         fetch=True,
     )
     if not rows:
-        return f"{SYMBOL} trades — none closed yet ({JOURNAL.describe()})."
-    lines = [f"{SYMBOL} — last {len(rows)} sent trades ({JOURNAL.describe()})", ""]
+        return (
+            f"📜 {pretty_symbol(SYMBOL)} trades — none closed yet "
+            f"({JOURNAL.describe()})."
+        )
+    lines = [
+        f"📜 {pretty_symbol(SYMBOL)} — last {len(rows)} sent trades",
+        f"🗄 {JOURNAL.describe()}",
+        "",
+    ]
     for r in rows:
         pts = r.get("result_pts")
         if pts is not None and is_gold():
@@ -2223,9 +2278,19 @@ def trades_report_text(limit=12):
         when = str(r.get("opened_at") or "")[:16]
         agree = r.get("agree")
         agree_s = f"{float(agree):.0%}" if agree is not None else "—"
+        grade = r.get("grade") or "—"
+        grade_icon = {"GUARANTEED": "🏆", "SAFE": "🟢", "RISKY": "🟡"}.get(grade, "•")
+        out = r.get("outcome") or "?"
+        out_icon = (
+            "✅" if out in ("TP1", "TP2", "TP3", "TP1_LOCK", "TP2_LOCK")
+            else ("🛑" if out == "SL" else ("🔁" if out == "REVERSED" else "•"))
+        )
+        money_icon = "💰" if (usd is not None and float(usd) > 0) else (
+            "💸" if (usd is not None and float(usd) < 0) else "➖"
+        )
         lines.append(
-            f"{when} {r.get('side')} {r.get('grade') or '—'} → {r.get('outcome')}\n"
-            f"  {pips:+.0f} pips · {usd_s} · agree {agree_s}"
+            f"{out_icon} {when} {r.get('side')} {grade_icon} {grade} → {out}\n"
+            f"  {pips:+.0f} pips · {money_icon} {usd_s} · agree {agree_s}"
         )
     return "\n".join(lines)
 

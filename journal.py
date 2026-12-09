@@ -471,6 +471,19 @@ JOURNAL = Journal()
 
 # ------------------------------------------------------------------ summaries
 GRADES = ["GUARANTEED", "SAFE", "RISKY"]
+GRADE_EMOJI = {
+    "GUARANTEED": "🏆",
+    "SAFE": "🟢",
+    "RISKY": "🟡",
+    "SKIPPED": "⏭",
+    "SKIP": "⏭",
+}
+AGREE_EMOJI = {
+    "<60%": "🔴",
+    "60-75%": "🟠",
+    "75-90%": "🟡",
+    "90%+": "🟢",
+}
 
 
 def _as_pips(part):
@@ -482,33 +495,71 @@ def _as_pips(part):
     return pts
 
 
-def _outcome_line(label, part):
+def _grade_label(label):
+    return f"{GRADE_EMOJI.get(label, '•')} {label}"
+
+
+def _wr_emoji(wr):
+    if wr >= 65:
+        return "🔥"
+    if wr >= 50:
+        return "✅"
+    if wr >= 40:
+        return "⚠️"
+    return "❌"
+
+
+def _money_emoji(usd):
+    if usd > 0:
+        return "💰"
+    if usd < 0:
+        return "💸"
+    return "➖"
+
+
+def _outcome_line(label, part, usd=None):
     n = len(part)
     pts = _as_pips(part)
     wins = int((pts > 0).sum())
+    wr = 100.0 * wins / n if n else 0.0
     out = part["outcome"]
-    return (
-        f"{label}: {n} | win {100.0 * wins / n:.0f}% | avg {pts.mean():+.0f} pips | "
-        f"TP3 {int((out == 'TP3').sum())} · TP2-lock {int((out == 'TP2_LOCK').sum())} · "
-        f"TP1-lock {int((out == 'TP1_LOCK').sum())} · "
-        f"SL {int((out == 'SL').sum())} · exp {int((out == 'EXPIRED').sum())}"
+    line = (
+        f"{_grade_label(label)}  ·  {n} trades  {_wr_emoji(wr)} {wr:.0f}% WR\n"
+        f"   avg {pts.mean():+.0f} pips"
     )
+    if usd is not None:
+        line += f"  ·  {_money_emoji(usd)} ${usd:+.2f}"
+    line += (
+        f"\n   ✅TP3 {int((out == 'TP3').sum())}  "
+        f"🔒TP2 {int((out == 'TP2_LOCK').sum())}  "
+        f"🔒TP1 {int((out == 'TP1_LOCK').sum())}  "
+        f"🛑SL {int((out == 'SL').sum())}  "
+        f"⏱exp {int((out == 'EXPIRED').sum())}"
+    )
+    rev = int((out == "REVERSED").sum())
+    if rev:
+        line += f"  🔁rev {rev}"
+    return line
 
 
 def summarize_scans(df, title):
     """Win rate per grade, the candle-rule question, and agreement buckets."""
     if df is None or df.empty:
-        return f"{title}\nNo scans recorded yet."
+        return f"📡 {title}\nNo scans recorded yet."
     df = df.copy()
     pending = int(df["outcome"].isna().sum())
     done = df[df["outcome"].notna() & (df["outcome"] != "UNRESOLVED")].copy()
-    lines = [title, f"{len(done)} resolved · {pending} still open"]
+    lines = [
+        f"📡 {title}",
+        f"✅ {len(done)} resolved  ·  ⏳ {pending} still open",
+    ]
     if done.empty:
         return "\n".join(lines)
 
     done["result_pts"] = done["result_pts"].astype(float)
     done["bucket"] = done["grade"].fillna("SKIPPED")
     lines.append("")
+    lines.append("📊 By grade (sent + skipped shadow):")
     for label in GRADES + ["SKIPPED"]:
         part = done[done["bucket"] == label]
         if len(part):
@@ -517,7 +568,7 @@ def summarize_scans(df, title):
     blocked = done[done["grade"].isna() & done["grade_if_candle"].notna()]
     if len(blocked):
         lines.append("")
-        lines.append("Blocked only by the candle rule (would have been):")
+        lines.append("🕯 Blocked only by the candle rule (would have been):")
         for label in GRADES:
             part = blocked[blocked["grade_if_candle"] == label]
             if len(part):
@@ -527,25 +578,45 @@ def summarize_scans(df, title):
     labels = ["<60%", "60-75%", "75-90%", "90%+"]
     done["agree_b"] = pd.cut(done["agree"].astype(float), bins=bins, labels=labels, right=False)
     lines.append("")
-    lines.append("By forecast agreement (all scans):")
+    lines.append("🎯 By forecast agreement:")
     for label in labels:
         part = done[done["agree_b"] == label]
         if len(part):
             pips = _as_pips(part)
             wr = 100.0 * (pips > 0).mean()
-            lines.append(f"  {label}: {len(part)} | win {wr:.0f}% | avg {pips.mean():+.0f} pips")
+            emoji = AGREE_EMOJI.get(label, "•")
+            lines.append(
+                f"  {emoji} {label}: {len(part)}  {_wr_emoji(wr)} {wr:.0f}% WR  "
+                f"avg {pips.mean():+.0f} pips"
+            )
     return "\n".join(lines)
 
 
 def summarize_trades(df):
     if df is None or df.empty:
-        return "Sent signals: none closed yet."
+        return "📤 Sent signals: none closed yet."
     df = df.copy()
     df["result_pts"] = df["result_pts"].astype(float)
-    lines = ["Sent signals (closed):"]
+    total_usd = float(df["result_usd"].astype(float).sum()) if "result_usd" in df else 0.0
+    pts = _as_pips(df)
+    wins = int((pts > 0).sum())
+    n = len(df)
+    wr = 100.0 * wins / n if n else 0.0
+    lines = [
+        "📤 Sent signals (closed)",
+        f"Σ {n} trades  {_wr_emoji(wr)} {wr:.0f}% WR  "
+        f"{_money_emoji(total_usd)} ${total_usd:+.2f}",
+        "",
+        "🏷 By grade:",
+    ]
+    any_grade = False
     for label in GRADES:
         part = df[df["grade"] == label]
         if len(part):
-            usd = part["result_usd"].astype(float).sum() if "result_usd" in part else 0.0
-            lines.append(_outcome_line(label, part) + f" | total ${usd:+.2f}")
+            any_grade = True
+            usd = float(part["result_usd"].astype(float).sum()) if "result_usd" in part else 0.0
+            lines.append(_outcome_line(label, part, usd=usd))
+    if not any_grade:
+        # Older rows may lack grade — still show totals.
+        lines.append(_outcome_line("RISKY", df, usd=total_usd))
     return "\n".join(lines)
