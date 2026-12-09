@@ -2079,6 +2079,12 @@ _AGREE_ICONS = {
 }
 
 
+def _stats_money(usd):
+    """+$4.17 / -$2.10"""
+    usd = float(usd or 0)
+    return f"+${usd:.2f}" if usd >= 0 else f"-${abs(usd):.2f}"
+
+
 def _stats_pips(df):
     """Display pips from journal result_pts."""
     if df is None or df.empty or "result_pts" not in df.columns:
@@ -2119,7 +2125,7 @@ def _stats_grade_block(title_icon, title, part, with_usd=False):
     ]
     if with_usd and "result_usd" in part.columns:
         usd = float(part["result_usd"].astype(float).sum())
-        lines.append(f"• Profit: {usd:+.2f}")
+        lines.append(f"• Profit: {_stats_money(usd)}")
     lines.append("")
     lines.append("<b>Trade outcomes:</b>")
     lines.append(f"✅ TP3: {oc['tp3']}")
@@ -2265,7 +2271,7 @@ def stats_text(state=None, all_time=False):
         lines += [
             f"📊 Total trades: <b>{n}</b>",
             f"✅ Win rate: <b>{wr:.0f}%</b>",
-            f"💰 Net profit: <b>{usd:+.2f}</b>",
+            f"💰 Net profit: <b>{_stats_money(usd)}</b>",
             "",
         ]
         for grade in ("GUARANTEED", "SAFE", "RISKY"):
