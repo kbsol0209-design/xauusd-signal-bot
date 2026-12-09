@@ -311,7 +311,9 @@ def choice_menu():
         "/eth   — ETHUSD (M5 by default, usually 24/7)\n"
         f"/m1 /m5 — chart timeframe (now M{SIGNAL_TF_MIN})\n"
         "/status — current symbol + market + TF\n"
-        "/stats — win rates (sent + skipped + open live)\n"
+        "/stats — session stats (clearable)\n"
+        "/statsall — all-time stats (kept forever)\n"
+        "/clearstats — zero the session stats page\n"
         "/agree — agree-band performance (shadow)\n"
         "/nearmiss — SL near-misses (how close to TP)\n"
         "/trades — last sent trades\n"
@@ -1927,22 +1929,92 @@ def open_signal_stats_block(sig):
     )
 
 
-def stats_text(days=14, state=None):
-    since = pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=days)
-    trades = JOURNAL.fetch_df(
-        "SELECT * FROM trades WHERE symbol=%s AND outcome IS NOT NULL AND outcome <> 'open' "
-        "AND opened_at >= %s",
-        (SYMBOL, since),
-    )
-    scans = JOURNAL.fetch_df(
-        "SELECT * FROM scans WHERE source='live' AND symbol=%s AND start_at >= %s",
-        (SYMBOL, since),
-    )
+STATS_SESSION_KEY = f"stats_session:{BOT_INSTANCE}"
+
+
+def get_stats_session_cleared_at():
+    """ISO timestamp of last /clearstats, or None if never cleared."""
+    raw = JOURNAL.get_state(STATS_SESSION_KEY)
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw) if isinstance(raw, str) else raw
+    except (TypeError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    return data.get("cleared_at")
+
+
+def clear_stats_session():
+    """Reset the clearable /stats window. /statsall is untouched."""
+    now = pd.Timestamp.now(tz="UTC").isoformat()
+    JOURNAL.set_state(STATS_SESSION_KEY, json.dumps({"cleared_at": now}))
+    return now
+
+
+def stats_text(state=None, all_time=False):
+    """
+    /stats     → session since last /clearstats (clearable page)
+    /statsall  → full journal history for this symbol (never cleared by /clearstats)
+    """
     open_block = ""
     if state and state.get("active"):
         open_block = open_signal_stats_block(state.get("active"))
+
+    if all_time:
+        trades = JOURNAL.fetch_df(
+            "SELECT * FROM trades WHERE symbol=%s AND outcome IS NOT NULL "
+            "AND outcome <> 'open'",
+            (SYMBOL,),
+        )
+        scans = JOURNAL.fetch_df(
+            "SELECT * FROM scans WHERE source='live' AND symbol=%s",
+            (SYMBOL,),
+        )
+        header = (
+            f"{SYMBOL} — ALL-TIME stats ({JOURNAL.describe()})\n"
+            f"This page is never cleared by /clearstats.\n"
+            f"Session page: /stats · clear session: /clearstats"
+        )
+    else:
+        cleared = get_stats_session_cleared_at()
+        if cleared:
+            since = pd.Timestamp(cleared)
+            since_label = f"since clear {str(cleared)[:16]} UTC"
+        else:
+            # Never cleared yet — show everything until they start a session.
+            since = None
+            since_label = "no clear yet (same as all data until /clearstats)"
+        if since is not None:
+            trades = JOURNAL.fetch_df(
+                "SELECT * FROM trades WHERE symbol=%s AND outcome IS NOT NULL "
+                "AND outcome <> 'open' AND opened_at >= %s",
+                (SYMBOL, since),
+            )
+            scans = JOURNAL.fetch_df(
+                "SELECT * FROM scans WHERE source='live' AND symbol=%s AND start_at >= %s",
+                (SYMBOL, since),
+            )
+        else:
+            trades = JOURNAL.fetch_df(
+                "SELECT * FROM trades WHERE symbol=%s AND outcome IS NOT NULL "
+                "AND outcome <> 'open'",
+                (SYMBOL,),
+            )
+            scans = JOURNAL.fetch_df(
+                "SELECT * FROM scans WHERE source='live' AND symbol=%s",
+                (SYMBOL,),
+            )
+        header = (
+            f"{SYMBOL} — SESSION stats ({JOURNAL.describe()})\n"
+            f"{since_label}\n"
+            f"Clearable with /clearstats · full history: /statsall"
+        )
+
     return (
-        f"{SYMBOL} — last {days} days ({JOURNAL.describe()})\n\n"
+        header
+        + "\n\n"
         + open_block
         + summarize_trades(trades)
         + "\n\n"
@@ -2619,7 +2691,17 @@ def poll_telegram_commands(state):
             send(f"Last scan on {SYMBOL} M{SIGNAL_TF_MIN}:\n{last}")
         elif cmd in ("/stats", "/journal", "/db"):
             resolve_shadow_scans(state, force=True)
-            send(stats_text(state=state))
+            send(stats_text(state=state, all_time=False))
+        elif cmd in ("/statsall", "/allstats", "/statsfull"):
+            resolve_shadow_scans(state, force=True)
+            send(stats_text(state=state, all_time=True))
+        elif cmd in ("/clearstats", "/statsreset", "/resetstats"):
+            when = clear_stats_session()
+            send(
+                f"Session stats cleared at {when[:16]} UTC.\n"
+                f"/stats now starts empty from this point.\n"
+                f"/statsall still has the full history."
+            )
         elif cmd in ("/agree", "/bands", "/agreeband"):
             resolve_shadow_scans(state, force=True)
             send(agree_report_text())
