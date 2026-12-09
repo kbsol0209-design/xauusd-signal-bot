@@ -49,7 +49,7 @@ def _load_dotenv(path):
 
 _load_dotenv(os.path.join(BOT_DIR, ".env"))
 
-from journal import JOURNAL, summarize_scans, summarize_trades, to_ts  # noqa: E402
+from journal import JOURNAL, to_ts  # noqa: E402
 import autotrade  # noqa: E402
 import news_calendar  # noqa: E402
 
@@ -2064,16 +2064,110 @@ def clear_stats_session():
     return now
 
 
+_STATS_RULE = "━━━━━━━━━━━━━━━━━━"
+_GRADE_ICONS = {
+    "GUARANTEED": "🏆",
+    "SAFE": "🟢",
+    "RISKY": "🟡",
+    "SKIPPED": "⏭",
+}
+_AGREE_ICONS = {
+    "<60%": "🔴",
+    "60-75%": "🟠",
+    "75-90%": "🟡",
+    "90%+": "🟢",
+}
+
+
+def _stats_pips(df):
+    """Display pips from journal result_pts."""
+    if df is None or df.empty or "result_pts" not in df.columns:
+        return pd.Series(dtype=float)
+    pts = df["result_pts"].astype(float)
+    if is_gold():
+        return pts / 10.0
+    return pts
+
+
+def _stats_outcome_counts(part):
+    out = part["outcome"] if "outcome" in part.columns else pd.Series(dtype=object)
+    return {
+        "tp3": int((out == "TP3").sum()),
+        "tp2": int((out == "TP2_LOCK").sum()),
+        "tp1": int((out == "TP1_LOCK").sum()),
+        "sl": int((out == "SL").sum()),
+        "exp": int((out == "EXPIRED").sum()),
+        "rev": int((out == "REVERSED").sum()),
+    }
+
+
+def _stats_grade_block(title_icon, title, part, with_usd=False):
+    """One grade section matching the SESSION REPORT layout."""
+    n = len(part)
+    if n == 0:
+        return ""
+    pips = _stats_pips(part)
+    wins = int((pips > 0).sum())
+    wr = 100.0 * wins / n
+    avg = float(pips.mean()) if n else 0.0
+    oc = _stats_outcome_counts(part)
+    lines = [
+        f"<b>{title_icon} {title}</b>",
+        f"• Trades: {n}",
+        f"• Win rate: {wr:.0f}%",
+        f"• Average: {avg:+.0f} pips",
+    ]
+    if with_usd and "result_usd" in part.columns:
+        usd = float(part["result_usd"].astype(float).sum())
+        lines.append(f"• Profit: {usd:+.2f}")
+    lines.append("")
+    lines.append("<b>Trade outcomes:</b>")
+    lines.append(f"✅ TP3: {oc['tp3']}")
+    lines.append(f"🔒 TP2: {oc['tp2']}")
+    lines.append(f"🔒 TP1: {oc['tp1']}")
+    lines.append(f"🛑 SL: {oc['sl']}")
+    lines.append(f"⏱ Expired: {oc['exp']}")
+    if oc["rev"]:
+        lines.append(f"🔁 Reversed: {oc['rev']}")
+    return "\n".join(lines)
+
+
+def _stats_scan_grade_block(title_icon, title, part):
+    n = len(part)
+    if n == 0:
+        return ""
+    pips = _stats_pips(part)
+    wins = int((pips > 0).sum())
+    wr = 100.0 * wins / n
+    avg = float(pips.mean()) if n else 0.0
+    oc = _stats_outcome_counts(part)
+    return (
+        f"<b>{title_icon} {title}</b>\n"
+        f"• Trades: {n}\n"
+        f"• Win rate: {wr:.0f}%\n"
+        f"• Average: {avg:+.0f} pips\n\n"
+        f"✅ TP3: {oc['tp3']} | 🔒 TP2: {oc['tp2']}\n"
+        f"🔒 TP1: {oc['tp1']} | 🛑 SL: {oc['sl']}"
+        + (f"\n🔁 Reversed: {oc['rev']}" if oc["rev"] else "")
+    )
+
+
+def _fmt_session_started(ts):
+    """12:10 UTC · 09 Dec 2026"""
+    t = pd.Timestamp(ts).tz_convert("UTC") if pd.Timestamp(ts).tzinfo else pd.Timestamp(ts, tz="UTC")
+    return t.strftime("%H:%M UTC · %d %b %Y")
+
+
 def stats_text(state=None, all_time=False):
     """
     /stats     → session since last /clearstats (clearable page)
     /statsall  → full journal history for this symbol (never cleared by /clearstats)
+    HTML for Telegram.
     """
-    open_block = ""
-    if state and state.get("active"):
-        open_block = open_signal_stats_block(state.get("active"))
-
     sym_sql, sym_params = journal_symbol_clause()
+    cleared = get_stats_session_cleared_at()
+    since = pd.Timestamp(cleared) if cleared else None
+
     if all_time:
         trades = JOURNAL.fetch_df(
             f"SELECT * FROM trades WHERE {sym_sql} AND outcome IS NOT NULL "
@@ -2084,21 +2178,13 @@ def stats_text(state=None, all_time=False):
             f"SELECT * FROM scans WHERE source='live' AND {sym_sql}",
             sym_params,
         )
-        header = (
-            f"📈 {pretty_symbol(SYMBOL)} — ALL-TIME stats\n"
-            f"🗄 {JOURNAL.describe()}\n"
-            f"🔒 Never cleared by /clearstats\n"
-            f"📎 /stats = session · /clearstats = reset session"
+        title = f"📈 <b>{pretty_symbol(SYMBOL)} — ALL-TIME REPORT</b>"
+        when_line = (
+            f"🕒 <b>All-time book</b> · never cleared by /clearstats"
+            if not cleared
+            else f"🕒 <b>All-time book</b> (session clear {_fmt_session_started(cleared)} does not affect this)"
         )
     else:
-        cleared = get_stats_session_cleared_at()
-        if cleared:
-            since = pd.Timestamp(cleared)
-            since_label = f"🕒 since clear {str(cleared)[:16]} UTC"
-        else:
-            # Never cleared yet — show everything until they start a session.
-            since = None
-            since_label = "🕒 no clear yet (full history until /clearstats)"
         if since is not None:
             trades = JOURNAL.fetch_df(
                 f"SELECT * FROM trades WHERE {sym_sql} AND outcome IS NOT NULL "
@@ -2109,6 +2195,7 @@ def stats_text(state=None, all_time=False):
                 f"SELECT * FROM scans WHERE source='live' AND {sym_sql} AND start_at >= %s",
                 sym_params + (since,),
             )
+            when_line = f"🕒 <b>Session started:</b> {_fmt_session_started(since)}"
         else:
             trades = JOURNAL.fetch_df(
                 f"SELECT * FROM trades WHERE {sym_sql} AND outcome IS NOT NULL "
@@ -2119,34 +2206,155 @@ def stats_text(state=None, all_time=False):
                 f"SELECT * FROM scans WHERE source='live' AND {sym_sql}",
                 sym_params,
             )
-        header = (
-            f"📊 {pretty_symbol(SYMBOL)} — SESSION stats\n"
-            f"🗄 {JOURNAL.describe()}\n"
-            f"{since_label}\n"
-            f"🧹 /clearstats · 📈 /statsall = all-time"
-        )
+            when_line = "🕒 <b>Session started:</b> not cleared yet (full history)"
+        title = f"📊 <b>{pretty_symbol(SYMBOL)} — SESSION REPORT</b>"
 
-    legend = ""
+    lines = [
+        title,
+        _STATS_RULE,
+        "",
+        when_line,
+        f"🗄 Database: {JOURNAL.describe()}",
+        "",
+        "📌 <code>/clearstats</code> — Reset stats",
+        "📈 <code>/statsall</code> — View all-time stats",
+        "",
+    ]
+
+    # Grading legend
     if is_gold() and GOLD_SCORE_GRADING:
-        legend = (
-            "\n\n"
-            "🧠 Gold score grades\n"
-            "🏆 GUARANTEED  score ≥4  (90%+ agree + streak 2–3)\n"
-            "🟢 SAFE        score ≥2\n"
-            "🟡 RISKY       score ≥0  "
-            f"{'ON' if GOLD_SEND_RISKY else 'off — withheld'}\n"
-            "⏭ SKIP        below threshold — not sent"
-        )
+        risky_note = "ON" if GOLD_SEND_RISKY else "Withheld"
+        lines += [
+            "🏆 <b>SIGNAL GRADING</b>",
+            _STATS_RULE,
+            f"🏆 GUARANTEED — Score ≥ {GOLD_SCORE_GUARANTEED}",
+            f"🟢 SAFE — Score ≥ {GOLD_SCORE_SAFE}",
+            f"🟡 RISKY — Score ≥ {GOLD_SCORE_RISKY} ({risky_note})",
+            "⏭ SKIP — Below threshold",
+            "",
+        ]
+    else:
+        lines += [
+            "🏆 <b>SIGNAL GRADING</b>",
+            _STATS_RULE,
+            "🏆 GUARANTEED",
+            "🟢 SAFE",
+            "🟡 RISKY",
+            "",
+        ]
 
-    return (
-        header
-        + legend
-        + "\n\n"
-        + open_block
-        + summarize_trades(trades)
-        + "\n\n"
-        + summarize_scans(scans, "Every scan incl. skipped (shadow outcomes)")
-    )
+    # Open trade snapshot (plain-friendly; keep short)
+    if state and state.get("active"):
+        lines.append(open_signal_stats_block(state.get("active")).rstrip())
+        lines.append("")
+
+    # 1. Sent signals
+    lines += [
+        "📤 <b>1. SENT SIGNALS</b>",
+        _STATS_RULE,
+    ]
+    if trades is None or trades.empty:
+        lines.append("No closed signals in this window yet.")
+    else:
+        tdf = trades.copy()
+        tdf["result_pts"] = tdf["result_pts"].astype(float)
+        pips = _stats_pips(tdf)
+        n = len(tdf)
+        wr = 100.0 * (pips > 0).mean()
+        usd = float(tdf["result_usd"].astype(float).sum()) if "result_usd" in tdf else 0.0
+        lines += [
+            f"📊 Total trades: <b>{n}</b>",
+            f"✅ Win rate: <b>{wr:.0f}%</b>",
+            f"💰 Net profit: <b>{usd:+.2f}</b>",
+            "",
+        ]
+        for grade in ("GUARANTEED", "SAFE", "RISKY"):
+            part = tdf[tdf["grade"] == grade] if "grade" in tdf.columns else tdf.iloc[0:0]
+            if part.empty and grade == "RISKY" and "grade" in tdf.columns:
+                # Older rows may be unlabeled — show unlabeled under RISKY only if no grades at all
+                pass
+            block = _stats_grade_block(_GRADE_ICONS[grade], f"{grade} GRADE", part, with_usd=True)
+            if block:
+                lines.append(block)
+                lines.append("")
+        # If nothing matched grades (legacy all-null), dump one total block
+        if "grade" in tdf.columns and tdf["grade"].notna().sum() == 0:
+            block = _stats_grade_block("🟡", "UNLABELED / LEGACY", tdf, with_usd=True)
+            lines.append(block)
+            lines.append("")
+
+    # 2. All scanned
+    lines += [
+        "📡 <b>2. ALL SCANNED SIGNALS</b>",
+        "<i>Including skipped signals (shadow results)</i>",
+        _STATS_RULE,
+    ]
+    if scans is None or scans.empty:
+        lines.append("No scans recorded yet.")
+    else:
+        sdf = scans.copy()
+        pending = int(sdf["outcome"].isna().sum()) if "outcome" in sdf.columns else 0
+        done = sdf[sdf["outcome"].notna() & (sdf["outcome"] != "UNRESOLVED")].copy() if "outcome" in sdf.columns else sdf.iloc[0:0]
+        lines += [
+            f"✅ Resolved: <b>{len(done)}</b>",
+            f"⏳ Still open: <b>{pending}</b>",
+            "",
+        ]
+        if not done.empty:
+            done["result_pts"] = done["result_pts"].astype(float)
+            done["bucket"] = done["grade"].fillna("SKIPPED")
+            for grade in ("GUARANTEED", "SAFE", "RISKY", "SKIPPED"):
+                part = done[done["bucket"] == grade]
+                block = _stats_scan_grade_block(_GRADE_ICONS[grade], grade, part)
+                if block:
+                    lines.append(block)
+                    lines.append("")
+
+    # 3. Forecast agreement
+    lines += [
+        "🎯 <b>3. FORECAST AGREEMENT</b>",
+        _STATS_RULE,
+    ]
+    if scans is None or scans.empty:
+        lines.append("No resolved scans yet.")
+    else:
+        sdf = scans.copy()
+        done = sdf[sdf["outcome"].notna() & (sdf["outcome"] != "UNRESOLVED")].copy() if "outcome" in sdf.columns else sdf.iloc[0:0]
+        if done.empty:
+            lines.append("No resolved scans yet.")
+        else:
+            done["result_pts"] = done["result_pts"].astype(float)
+            bins = [0, 0.6, 0.75, 0.9, 1.01]
+            labels = ["<60%", "60-75%", "75-90%", "90%+"]
+            done["agree_b"] = pd.cut(
+                done["agree"].astype(float), bins=bins, labels=labels, right=False
+            )
+            any_band = False
+            for label in labels:
+                part = done[done["agree_b"] == label]
+                if part.empty:
+                    continue
+                any_band = True
+                pips = _stats_pips(part)
+                wr = 100.0 * (pips > 0).mean()
+                avg = float(pips.mean())
+                icon = _AGREE_ICONS.get(label, "•")
+                lines += [
+                    f"{icon} Agreement {label}",
+                    f"• Signals: {len(part)}",
+                    f"• Win rate: {wr:.0f}%",
+                    f"• Average: {avg:+.0f} pips",
+                    "",
+                ]
+            if not any_band:
+                lines.append("No agree-band data yet.")
+
+    lines += [
+        _STATS_RULE,
+        f"🔰 <b>{BRAND_NAME}</b>",
+        "<i>Automated Gold Signal Statistics</i>",
+    ]
+    return "\n".join(lines)
 
 
 def agree_report_text(days=14):
@@ -2475,11 +2683,11 @@ def pretty_symbol(symbol=None):
     """Channel label: GOLD (XAUUSD), BTC (BTCUSD), ETH (ETHUSD)."""
     sym = (symbol or SYMBOL).upper()
     if "XAU" in sym or "GOLD" in sym:
-        return f"GOLD ({sym})"
+        return "GOLD (XAUUSD)"
     if "BTC" in sym:
-        return f"BTC ({sym})"
+        return "BTC (BTCUSD)"
     if "ETH" in sym:
-        return f"ETH ({sym})"
+        return "ETH (ETHUSD)"
     return sym
 
 
@@ -2852,16 +3060,21 @@ def poll_telegram_commands(state):
             send(f"Last scan on {SYMBOL} M{SIGNAL_TF_MIN}:\n{last}")
         elif cmd in ("/stats", "/journal", "/db"):
             resolve_shadow_scans(state, force=True)
-            send(stats_text(state=state, all_time=False))
+            send_to(CHAT_ID, stats_text(state=state, all_time=False), parse_mode="HTML")
         elif cmd in ("/statsall", "/allstats", "/statsfull"):
             resolve_shadow_scans(state, force=True)
-            send(stats_text(state=state, all_time=True))
+            send_to(CHAT_ID, stats_text(state=state, all_time=True), parse_mode="HTML")
         elif cmd in ("/clearstats", "/statsreset", "/resetstats"):
             when = clear_stats_session()
-            send(
-                f"Session stats cleared at {when[:16]} UTC.\n"
-                f"/stats now starts empty from this point.\n"
-                f"/statsall still has the full history."
+            send_to(
+                CHAT_ID,
+                (
+                    f"🧹 <b>Session stats cleared</b>\n"
+                    f"🕒 {_fmt_session_started(when)}\n\n"
+                    f"📊 <code>/stats</code> now starts empty from this point.\n"
+                    f"📈 <code>/statsall</code> still has the full history."
+                ),
+                parse_mode="HTML",
             )
         elif cmd in ("/clearpause", "/resumetrade", "/unpause"):
             state["cooldown_until"] = None
