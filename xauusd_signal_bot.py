@@ -23,7 +23,6 @@ import os
 import random
 import sys
 import time
-from collections import Counter
 from datetime import datetime, timezone
 
 import pandas as pd
@@ -188,17 +187,6 @@ COOLDOWN_MINUTES = float(os.getenv("COOLDOWN_MINUTES", "15"))
 LOSS_PAUSE_USD = float(os.getenv("LOSS_PAUSE_USD", "7"))
 LOSS_PAUSE_MINUTES = float(os.getenv("LOSS_PAUSE_MINUTES", "30"))
 SAFE_MODE_AFTER_LOSS = int(os.getenv("SAFE_MODE_AFTER_LOSS", "1"))  # next N entries must be SAFE/GUARANTEED
-# After each loss: keep Kronos, but study that trade vs past similar ones and cool weak setups.
-LEARN_FROM_LOSSES = os.getenv("LEARN_FROM_LOSSES", "1").strip() not in (
-    "0", "false", "False", "no",
-)
-LEARN_LOOKBACK = int(os.getenv("LEARN_LOOKBACK", "40"))  # past closed trades to compare against
-LEARN_MIN_LOSSES = int(os.getenv("LEARN_MIN_LOSSES", "1"))  # 1 = learn after every loss
-LEARN_LESSON_HOURS = float(os.getenv("LEARN_LESSON_HOURS", "4"))  # base cool-down after 1 loss
-LEARN_LESSON_HOURS_STREAK = float(os.getenv("LEARN_LESSON_HOURS_STREAK", "8"))  # after 2+ losses
-LEARN_SIMILAR_MIN = int(os.getenv("LEARN_SIMILAR_MIN", "3"))  # need this many past twins to trust WR
-LEARN_BAD_WR = float(os.getenv("LEARN_BAD_WR", "0.40"))  # cool fingerprint if similar WR below this
-LEARN_NOTIFY = os.getenv("LEARN_NOTIFY", "1").strip() not in ("0", "false", "False", "no")
 # Win hype spam guard — only one short "booom" every N seconds (never on SL).
 HYPE_MIN_SECONDS = float(os.getenv("HYPE_MIN_SECONDS", "2700"))  # 45 min
 # Replace open trade only with a stronger OPPOSITE setup (not every contrary signal).
@@ -331,66 +319,10 @@ def choice_menu():
         "/autostatus — auto-trade caps + kill switch\n"
         "/pnl — today + all-time profit/loss\n"
         "/resetdaily — zero today's P/L (all-time kept)\n"
-        "/lessons — what recent losses taught the bot\n"
-        "/learn — re-study recent losers now\n"
-        "/clearlessons — drop cool-downs so signals can send again\n"
         "/news — USD economic calendar status\n"
         "/backtest — last backtest result\n"
         "/help"
     )
-
-
-def lessons_text(state):
-    """Owner view of temporary filters learned from losing trades."""
-    lessons = active_lessons(state)
-    if not lessons:
-        return (
-            f"No active lessons on {pretty_symbol(SYMBOL)}.\n"
-            f"After every loss I keep Kronos, check that trade vs the last "
-            f"{LEARN_LOOKBACK} past trades, and cool weak setups "
-            f"(~{LEARN_LESSON_HOURS:.0f}h, longer on a streak).\n"
-            f"Send /learn to force a study now."
-        )
-    lines = [
-        f"🧠 Active lessons · {pretty_symbol(lessons.get('symbol') or SYMBOL)}",
-        f"From streak of {lessons.get('from_losses')} loss(es) · "
-        f"{money(float(lessons.get('usd') or 0))}",
-        f"Until {str(lessons.get('until') or '')[:16]} UTC",
-        "Kronos unchanged — gate only.",
-    ]
-    seed = lessons.get("seed") or {}
-    if seed:
-        lines.append(
-            f"Last loser: {seed.get('side')} {seed.get('grade')} "
-            f"{seed.get('band')}/{seed.get('bucket')}"
-        )
-    sim = lessons.get("similar") or {}
-    if sim.get("n"):
-        wr = sim.get("wr")
-        wr_txt = f"{wr * 100:.0f}% WR" if wr is not None else "n/a WR"
-        lines.append(
-            f"Past similar: {sim.get('wins')}W/{sim.get('losses')}L "
-            f"({wr_txt}, {money(float(sim.get('usd') or 0))}) n={sim.get('n')}"
-        )
-    lines.append("")
-    lines.append("Actions:")
-    for note in lessons.get("notes") or []:
-        lines.append(f"• {note}")
-    bans = []
-    if lessons.get("ban_bands"):
-        bans.append("bands " + ",".join(lessons["ban_bands"]))
-    if lessons.get("ban_agree_buckets"):
-        bans.append("agree " + ",".join(lessons["ban_agree_buckets"]))
-    if lessons.get("ban_risky"):
-        bans.append("RISKY")
-    if lessons.get("ban_side"):
-        bans.append(f"side {lessons['ban_side']}")
-    if lessons.get("cool_fingerprints"):
-        bans.append(f"{len(lessons['cool_fingerprints'])} fingerprints")
-    if bans:
-        lines.append("")
-        lines.append("Blocking: " + " · ".join(bans))
-    return "\n".join(lines)
 
 
 def pred_len_for(tf_min=None, symbol=None):
@@ -424,349 +356,11 @@ def expire_limit_hours():
     return min(EXPIRE_HOURS, max(floor_h, horizon_h * mult))
 
 
-def agree_bucket(agree):
-    a = float(agree or 0)
-    if a < 0.60:
-        return "outer_low"
-    if a < 0.75:
-        return "soft"
-    if a <= 0.90:
-        return "core"
-    return "outer_high"
-
-
-def _is_loss_row(row):
-    if (row.get("outcome") or "") == "SL":
-        return True
-    try:
-        return float(row.get("result_usd") or 0) < 0
-    except (TypeError, ValueError):
-        return False
-
-
-def _is_win_row(row):
-    if (row.get("outcome") or "") in ("TP1", "TP2", "TP3", "TP1_LOCK", "TP2_LOCK"):
-        return True
-    try:
-        return float(row.get("result_usd") or 0) > 0
-    except (TypeError, ValueError):
-        return False
-
-
-def trade_fingerprint(row):
-    """Compact label for 'what kind of setup was this' (judge features, not Kronos)."""
-    return {
-        "side": row.get("side") or "?",
-        "grade": row.get("grade") or "?",
-        "band": row.get("gold_band") or "none",
-        "bucket": agree_bucket(row.get("agree")),
-        "risk_tier": row.get("risk_tier") or "normal",
-    }
-
-
-def fetch_recent_closed_trades(symbol=None, limit=None):
-    """Latest closed journal trades for the active (or given) symbol."""
-    sym = (symbol or SYMBOL or "").upper()
-    lim = int(limit or LEARN_LOOKBACK)
-    rows = JOURNAL.safe(
-        """
-        SELECT symbol, side, grade, agree, gold_band, risk_tier,
-               outcome, result_usd, result_pts, opened_at, closed_at, reason
-        FROM trades
-        WHERE symbol=%s
-          AND outcome IS NOT NULL
-          AND outcome <> 'open'
-        ORDER BY opened_at DESC
-        LIMIT %s
-        """,
-        (sym, lim),
-        fetch=True,
-    )
-    return rows or []
-
-
-def similar_trade_stats(history, seed, exclude_first=True):
-    """
-    How did past trades like `seed` do?
-    Similar = same agree-bucket, and same band when both have a band.
-    """
-    seed_fp = trade_fingerprint(seed)
-    rows = history[1:] if exclude_first and history else history
-    twins = []
-    for row in rows:
-        fp = trade_fingerprint(row)
-        if fp["bucket"] != seed_fp["bucket"]:
-            continue
-        if seed_fp["band"] not in ("none", "") and fp["band"] not in ("none", ""):
-            if fp["band"] != seed_fp["band"]:
-                continue
-        twins.append(row)
-    if not twins:
-        return {"n": 0, "wins": 0, "losses": 0, "wr": None, "usd": 0.0, "fp": seed_fp}
-    wins = sum(1 for r in twins if _is_win_row(r))
-    losses = sum(1 for r in twins if _is_loss_row(r))
-    usd = sum(float(r.get("result_usd") or 0) for r in twins)
-    decided = wins + losses
-    wr = (wins / decided) if decided else None
-    return {
-        "n": len(twins),
-        "wins": wins,
-        "losses": losses,
-        "wr": wr,
-        "usd": usd,
-        "fp": seed_fp,
-    }
-
-
-def active_lessons(state):
-    """Return current lessons dict, or None if missing/expired."""
-    lessons = state.get("lessons")
-    if not lessons:
-        return None
-    until = lessons.get("until")
-    if not until:
-        return None
-    try:
-        if pd.Timestamp.now(tz="UTC") >= pd.Timestamp(until):
-            state["lessons"] = None
-            return None
-    except Exception:
-        state["lessons"] = None
-        return None
-    # Gold is almost always graded RISKY — a global RISKY ban = zero signals.
-    if is_gold() and lessons.get("ban_risky"):
-        lessons["ban_risky"] = False
-        notes = [n for n in (lessons.get("notes") or []) if "RISKY" not in n]
-        lessons["notes"] = notes
-    # Never keep soft fingerprint cools on the gold core lane (that blanks the bot).
-    if is_gold():
-        cool = []
-        for key in lessons.get("cool_fingerprints") or []:
-            parts = str(key).split("|")
-            if len(parts) >= 3 and parts[1] == "core" and parts[0] == "*":
-                continue  # drop *|core|…
-            cool.append(key)
-        lessons["cool_fingerprints"] = cool
-    return lessons
-
-
-def lesson_blocks_setup(state, analysis):
-    """
-    If recent-loss lessons ban this setup, return a skip reason string.
-    Otherwise None (setup is allowed). Kronos still forecasts — we just skip send.
-    """
-    lessons = active_lessons(state)
-    if not lessons or not analysis:
-        return None
-    band = analysis.get("gold_band") or ""
-    if band and band in (lessons.get("ban_bands") or []):
-        return f"lesson: {band} band cooled (past losses)"
-    bucket = agree_bucket(analysis.get("agree"))
-    if bucket in (lessons.get("ban_agree_buckets") or []):
-        return f"lesson: {bucket} agree cooled (past losses)"
-    # ban_risky only for non-gold — gold RISKY is the normal send grade.
-    if (not is_gold()) and lessons.get("ban_risky") and analysis.get("grade") == "RISKY":
-        return "lesson: RISKY cooled (past losses)"
-    ban_side = lessons.get("ban_side")
-    if ban_side and analysis.get("side") == ban_side:
-        return f"lesson: {ban_side} cooled (one-sided losses)"
-    # Exact fingerprint cool. Soft cool only for weak bands (never gold core).
-    cool = lessons.get("cool_fingerprints") or []
-    side = analysis.get("side") or "?"
-    grade = analysis.get("grade") or "?"
-    band_key = band or "none"
-    fp_key = f"{side}|{band_key}|{bucket}|{grade}"
-    soft_key = f"*|{band_key}|{bucket}|"
-    if fp_key in cool:
-        return f"lesson: setup like last loser cooled ({side} {bucket}/{band or '—'})"
-    if soft_key in cool and band_key in ("outer", "soft", "none"):
-        return f"lesson: weak-band setup cooled ({bucket}/{band or '—'})"
-    return None
-
-
-def learn_from_recent_losses(state, force=False):
-    """
-    After a loss (default: every single one): keep Kronos as-is, open the journal,
-    compare the losing setup to past similar trades, and temporarily cool whatever
-    just failed / historically fails. Next scans still use Kronos — we only gate sends.
-    """
-    if not LEARN_FROM_LOSSES and not force:
-        return None
-    # Avoid double Telegram spam when streak learn + $ pause fire on same close.
-    if not force:
-        last_at = state.get("lessons_learned_at")
-        if last_at:
-            try:
-                age_s = (pd.Timestamp.now(tz="UTC") - pd.Timestamp(last_at)).total_seconds()
-                if age_s < 90 and active_lessons(state):
-                    return state.get("lessons")
-            except Exception:
-                pass
-
-    rows = fetch_recent_closed_trades(SYMBOL, LEARN_LOOKBACK)
-    if not rows:
-        return None
-
-    # Current consecutive-loss run (newest first).
-    streak = []
-    for row in rows:
-        if _is_loss_row(row):
-            streak.append(row)
-        else:
-            break
-    if len(streak) < LEARN_MIN_LOSSES and not force:
-        return None
-    if not streak:
-        # /learn with no open streak — study all losers in window.
-        streak = [r for r in rows if _is_loss_row(r)]
-        if not streak:
-            return None
-
-    seed = streak[0]
-    seed_fp = trade_fingerprint(seed)
-    similar = similar_trade_stats(rows, seed, exclude_first=True)
-    streak_n = len(streak)
-    usd_sum = sum(float(r.get("result_usd") or 0) for r in streak)
-
-    # Merge with any still-active lessons (stack knowledge across losses).
-    prev = active_lessons(state) or {}
-    ban_bands = list(prev.get("ban_bands") or [])
-    ban_buckets = list(prev.get("ban_agree_buckets") or [])
-    cool_fps = list(prev.get("cool_fingerprints") or [])
-    ban_risky = bool(prev.get("ban_risky"))
-    ban_side = prev.get("ban_side")
-    notes = []
-
-    # 1) Cool the exact losing fingerprint. Soft-cool only weak bands (never gold core).
-    exact_key = f"{seed_fp['side']}|{seed_fp['band']}|{seed_fp['bucket']}|{seed_fp['grade']}"
-    if exact_key not in cool_fps:
-        cool_fps.append(exact_key)
-    if seed_fp["band"] in ("outer", "soft") or seed_fp["bucket"] in (
-        "outer_low", "outer_high", "soft",
-    ):
-        soft_key = f"*|{seed_fp['band']}|{seed_fp['bucket']}|"
-        if soft_key not in cool_fps:
-            cool_fps.append(soft_key)
-    notes.append(
-        f"cool like last loss: {seed_fp['side']} {seed_fp['grade']} "
-        f"{seed_fp['band']}/{seed_fp['bucket']}"
-    )
-
-    # 2) Past similar trades — widen bans on weak bands/buckets only (not all RISKY).
-    if similar["n"] >= LEARN_SIMILAR_MIN and similar["wr"] is not None:
-        wr_pct = similar["wr"] * 100
-        notes.append(
-            f"past similar: {similar['wins']}W/{similar['losses']}L "
-            f"({wr_pct:.0f}% WR, {money(similar['usd'])}) over {similar['n']}"
-        )
-        if similar["wr"] < LEARN_BAD_WR:
-            if seed_fp["band"] in ("outer", "soft") and seed_fp["band"] not in ban_bands:
-                ban_bands.append(seed_fp["band"])
-                notes.append(
-                    f"ban {seed_fp['band']} band — similar WR {wr_pct:.0f}% "
-                    f"< {LEARN_BAD_WR:.0%}"
-                )
-            if seed_fp["bucket"] in ("outer_low", "outer_high", "soft"):
-                if seed_fp["bucket"] not in ban_buckets:
-                    ban_buckets.append(seed_fp["bucket"])
-                    notes.append(f"ban {seed_fp['bucket']} agree — historically weak")
-            # Global RISKY ban only on crypto — gold's normal grade is RISKY.
-            if seed_fp["grade"] == "RISKY" and not is_gold():
-                ban_risky = True
-                notes.append("cool RISKY — similar setups underperform")
-    elif similar["n"] > 0:
-        notes.append(
-            f"past similar: only {similar['n']} twin(s) "
-            f"(need {LEARN_SIMILAR_MIN} for hard ban) — fingerprint cool only"
-        )
-    else:
-        notes.append("no past twins in journal — fingerprint cool only")
-
-    # 3) Escalate when we lose again (2+ in a row).
-    hours = LEARN_LESSON_HOURS
-    if streak_n >= 2:
-        hours = LEARN_LESSON_HOURS_STREAK
-        if (not is_gold()) and (
-            seed_fp["grade"] == "RISKY"
-            or any(trade_fingerprint(r)["grade"] == "RISKY" for r in streak[:3])
-        ):
-            ban_risky = True
-            if "cool RISKY (loss streak)" not in notes:
-                notes.append("cool RISKY (loss streak)")
-        sides = Counter((r.get("side") or "?") for r in streak)
-        top_side, side_n = sides.most_common(1)[0]
-        if top_side in ("BUY", "SELL") and side_n >= 2 and side_n / streak_n >= 0.66:
-            ban_side = top_side
-            notes.append(f"cool {ban_side} — {side_n}/{streak_n} streak same side")
-        if int(state.get("safe_mode_remaining") or 0) < 1:
-            state["safe_mode_remaining"] = max(1, SAFE_MODE_AFTER_LOSS)
-            if is_gold():
-                notes.append("SAFE mode: next gold entry must be core band")
-            else:
-                notes.append("SAFE mode: next entry must be SAFE/GUARANTEED")
-
-    # Single loss on a weak band → soft-ban that band briefly (not all RISKY).
-    if streak_n == 1 and seed_fp["band"] in ("outer", "soft"):
-        if seed_fp["band"] not in ban_bands:
-            ban_bands.append(seed_fp["band"])
-            notes.append(f"soft-ban {seed_fp['band']} after this loss")
-
-    # Gold never carries ban_risky — it would silence the bot.
-    if is_gold():
-        ban_risky = False
-
-    if not notes:
-        return None
-
-    until = (
-        pd.Timestamp.now(tz="UTC") + pd.Timedelta(hours=hours)
-    ).isoformat()
-    lessons = {
-        "until": until,
-        "ban_bands": ban_bands,
-        "ban_agree_buckets": ban_buckets,
-        "ban_risky": ban_risky,
-        "ban_side": ban_side,
-        "cool_fingerprints": cool_fps[-12:],  # cap growth
-        "notes": notes,
-        "from_losses": streak_n,
-        "usd": round(usd_sum, 2),
-        "symbol": SYMBOL,
-        "seed": seed_fp,
-        "similar": {
-            "n": similar["n"],
-            "wins": similar["wins"],
-            "losses": similar["losses"],
-            "wr": None if similar["wr"] is None else round(similar["wr"], 3),
-            "usd": round(similar["usd"], 2),
-        },
-        "at": pd.Timestamp.now(tz="UTC").isoformat(),
-    }
-    state["lessons"] = lessons
-    state["lessons_learned_at"] = lessons["at"]
-    log.info(
-        "Learned after loss on %s (streak %d): %s",
-        SYMBOL, streak_n, "; ".join(notes),
-    )
-    if LEARN_NOTIFY:
-        send(
-            f"🧠 Learned after loss #{streak_n} on {pretty_symbol(SYMBOL)}\n"
-            f"Just lost: {seed_fp['side']} {seed_fp['grade']} "
-            f"{seed_fp['band']}/{seed_fp['bucket']}\n"
-            f"Streak P/L: {money(usd_sum)}\n"
-            f"Kronos unchanged — tightening the gate only.\n"
-            f"Actions (~{hours:.0f}h):\n"
-            + "\n".join(f"• {note}" for note in notes)
-            + f"\nExpires {until[:16]} UTC · /lessons"
-        )
-    return lessons
-
-
 def note_trade_result_for_loss_usd(state, result_usd, outcome):
     """
     Track consecutive realized $ losses. At −LOSS_PAUSE_USD, pause LOSS_PAUSE_MINUTES
     then require SAFE/GUARANTEED for the next SAFE_MODE_AFTER_LOSS signal(s).
-    Every loss also re-studies past trades (Kronos stays; judge learns).
+    A win/flat resets the $ streak.
     """
     usd = float(result_usd or 0)
     if usd >= 0:
@@ -778,10 +372,6 @@ def note_trade_result_for_loss_usd(state, result_usd, outcome):
     streak_n = int(state.get("loss_streak_n") or 0) + 1
     state["loss_streak_usd"] = streak_usd
     state["loss_streak_n"] = streak_n
-
-    # Learn from this loss vs past journal (default: every single loss).
-    if streak_n >= LEARN_MIN_LOSSES:
-        learn_from_recent_losses(state)
 
     if LOSS_PAUSE_USD <= 0:
         return False
@@ -795,8 +385,6 @@ def note_trade_result_for_loss_usd(state, result_usd, outcome):
     state["streak_cooldown"] = True
     safe_n = max(0, SAFE_MODE_AFTER_LOSS)
     state["safe_mode_remaining"] = safe_n
-    # Refresh lessons at the hard pause too (may refine bans).
-    learn_from_recent_losses(state)
     send(
         f"⏸ ${abs(LOSS_PAUSE_USD):.0f} loss pause\n"
         f"{streak_n} losses in a row · {money(streak_usd)} "
@@ -2512,33 +2100,27 @@ def resolve_shadow_scans(state, force=False):
             JOURNAL.resolve_scan(row["id"], result)
 
 
-def maybe_tune_from_journal(state=None):
+def maybe_tune_from_journal():
     """
-    Soft learning from the journal (not Kronos weights):
-      1) GUARANTEED win-rate → nudge MIN_AGREE
-      2) If recent losers cluster, refresh temporary lessons in state
+    Soft learning: if GUARANTEED win rate is poor, raise the bar in-process.
+    Does not retrain Kronos — only our grade gates.
     """
     global MIN_AGREE
     rows = JOURNAL.safe(
         "SELECT outcome FROM trades WHERE grade='GUARANTEED' AND outcome IN ('TP3','TP2','TP2_LOCK','TP1_LOCK','SL')",
         fetch=True,
-    ) or []
+    )
     wins = sum(1 for r in rows if r["outcome"] in ("TP3", "TP2", "TP2_LOCK", "TP1_LOCK"))
     total = len(rows)
-    if total >= 8:
-        wr = wins / total
-        if wr < 0.40 and MIN_AGREE < 0.80:
-            MIN_AGREE = min(0.80, MIN_AGREE + 0.05)
-            log.info("Tune: GUARANTEED WR %.0f%% — raised MIN_AGREE to %.2f", wr * 100, MIN_AGREE)
-        elif wr > 0.55 and MIN_AGREE > 0.60:
-            MIN_AGREE = max(0.60, MIN_AGREE - 0.02)
-            log.info("Tune: GUARANTEED WR %.0f%% — eased MIN_AGREE to %.2f", wr * 100, MIN_AGREE)
-    if state is not None and LEARN_FROM_LOSSES and not active_lessons(state):
-        # Quiet refresh only when no lesson is already active (avoid spam).
-        recent = fetch_recent_closed_trades(SYMBOL, LEARN_LOOKBACK)
-        loss_n = sum(1 for r in recent if _is_loss_row(r))
-        if loss_n >= LEARN_MIN_LOSSES:
-            learn_from_recent_losses(state)
+    if total < 8:
+        return
+    wr = wins / total
+    if wr < 0.40 and MIN_AGREE < 0.80:
+        MIN_AGREE = min(0.80, MIN_AGREE + 0.05)
+        log.info("Tune: GUARANTEED WR %.0f%% — raised MIN_AGREE to %.2f", wr * 100, MIN_AGREE)
+    elif wr > 0.55 and MIN_AGREE > 0.60:
+        MIN_AGREE = max(0.60, MIN_AGREE - 0.02)
+        log.info("Tune: GUARANTEED WR %.0f%% — eased MIN_AGREE to %.2f", wr * 100, MIN_AGREE)
 
 
 # ----------------------------------------------------------------- telegram
@@ -3045,27 +2627,6 @@ def poll_telegram_commands(state):
             send(nearmiss_report_text())
         elif cmd in ("/trades", "/history", "/closed"):
             send(trades_report_text())
-        elif cmd in ("/lessons", "/lesson", "/learned"):
-            send(lessons_text(state))
-        elif cmd in ("/clearlessons", "/clearmode", "/unlearn"):
-            state["lessons"] = None
-            state["lessons_learned_at"] = None
-            state["safe_mode_remaining"] = 0
-            save_state(state)
-            send("Cleared lessons + SAFE mode. Scanning normal again.")
-        elif cmd in ("/learn", "/restudy", "/study"):
-            # Force a fresh look at recent losers (owner DM).
-            got = learn_from_recent_losses(state, force=True)
-            save_state(state)
-            if got:
-                send(lessons_text(state))
-            else:
-                send(
-                    f"Not enough loser pattern yet on {pretty_symbol(SYMBOL)}.\n"
-                    f"Need ≥{LEARN_MIN_LOSSES} losses in the last "
-                    f"{LEARN_LOOKBACK} closed trades with a clear band/agree/side cluster.\n\n"
-                    + lessons_text(state)
-                )
         elif cmd in ("/backtest", "/bt"):
             send(backtest_text())
         elif cmd in ("/autostatus", "/auto?"):
@@ -3145,10 +2706,7 @@ def load_state():
         state = json.loads(raw) if raw else None
     except json.JSONDecodeError:
         state = None
-    state = state or {"active": None, "last_candle": None, "market_open": None, "symbol": SYMBOL}
-    # Drop expired / gold-toxic lessons so a redeploy cannot stay silent.
-    active_lessons(state)
-    return state
+    return state or {"active": None, "last_candle": None, "market_open": None, "symbol": SYMBOL}
 
 
 def save_state(state):
@@ -3314,7 +2872,7 @@ def step(state):
             autotrade.record_realized_pnl(realized, source=outcome)
             apply_post_close_cooldown(state, outcome, realized)
             state["active"] = None
-            maybe_tune_from_journal(state)
+            maybe_tune_from_journal()
         save_state(state)
         # Keep scanning while a trade is open so a stronger OPPOSITE can reverse it.
         if not market_open:
@@ -3472,25 +3030,19 @@ def scan(state, allow_entry, allow_reverse=False):
     )
     taken = bool(a and a.get("grade") and (allow_entry or reverse))
     safe_left = int(state.get("safe_mode_remaining") or 0)
-    if taken and allow_entry and not reverse and safe_left > 0:
-        # Gold almost never grades SAFE — require core band instead of SAFE label.
-        if is_gold():
-            if (a.get("gold_band") or "") != "core":
-                taken = False
-                reason += (
-                    f" (SAFE mode: gold needs core band, have "
-                    f"{a.get('gold_band') or '—'} — {safe_left} left)"
-                )
-        elif (a.get("grade") or "") not in ("SAFE", "GUARANTEED"):
-            taken = False
-            reason += (
-                f" (SAFE mode: need SAFE/GUARANTEED, have {a.get('grade')} — "
-                f"{safe_left} left)"
-            )
-    lesson_skip = lesson_blocks_setup(state, a) if (taken and allow_entry and not reverse) else None
-    if lesson_skip:
+    if (
+        taken
+        and allow_entry
+        and not reverse
+        and safe_left > 0
+        and (a.get("grade") or "") not in ("SAFE", "GUARANTEED")
+    ):
+        # After a $ loss pause: withhold RISKY until we push a safer setup once.
         taken = False
-        reason += f" ({lesson_skip})"
+        reason += (
+            f" (SAFE mode: need SAFE/GUARANTEED, have {a.get('grade')} — "
+            f"{safe_left} left)"
+        )
     if a and a.get("grade") and not taken:
         reason += " (not sent: trade open or cooldown)"
     if reverse:
@@ -3520,18 +3072,12 @@ def scan(state, allow_entry, allow_reverse=False):
                 f"Close the open {old_side} — stronger {a['side']} {a['grade']} replacing it.\n"
                 f"New signal follows."
             )
-        cleared_safe = False
-        if allow_entry and not reverse and safe_left > 0:
-            if is_gold() and (a.get("gold_band") or "") == "core":
-                cleared_safe = True
-            elif (not is_gold()) and a.get("grade") in ("SAFE", "GUARANTEED"):
-                cleared_safe = True
-        if cleared_safe:
+        if allow_entry and not reverse and safe_left > 0 and a.get("grade") in ("SAFE", "GUARANTEED"):
             state["safe_mode_remaining"] = max(0, safe_left - 1)
             preface = (
                 (preface + "\n") if preface else ""
             ) + (
-                f"🛡 SAFE mode entry ({a.get('grade')} / {a.get('gold_band') or '—'}) — "
+                f"🛡 SAFE mode entry ({a['grade']}) — "
                 f"{state['safe_mode_remaining']} safer push(es) left after this."
             )
         build_and_send_signal(state, a, reason, scan_id, preface=preface)
