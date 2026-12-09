@@ -169,6 +169,18 @@ GOLD_MARK_SAFE_GUARANTEED = os.getenv("GOLD_MARK_SAFE_GUARANTEED", "1").strip() 
 GOLD_SKIP_SAFE_GUARANTEED = os.getenv("GOLD_SKIP_SAFE_GUARANTEED", "0").strip() not in (
     "0", "false", "False", "no",
 )
+# Gold score grading (from journal: 90%+ agree with a 2–3 bar early streak wins most;
+# 75–90% agree, 4/4 streaks and mid-size moves without a streak lose). 0 = old band rules.
+GOLD_SCORE_GRADING = os.getenv("GOLD_SCORE_GRADING", "1").strip() not in (
+    "0", "false", "False", "no",
+)
+GOLD_SCORE_GUARANTEED = int(os.getenv("GOLD_SCORE_GUARANTEED", "4"))
+GOLD_SCORE_SAFE = int(os.getenv("GOLD_SCORE_SAFE", "2"))
+GOLD_SCORE_RISKY = int(os.getenv("GOLD_SCORE_RISKY", "0"))
+# RISKY (score 0–1) lost in every journal slice — withheld unless turned on.
+GOLD_SEND_RISKY = os.getenv("GOLD_SEND_RISKY", "0").strip() not in (
+    "0", "false", "False", "no",
+)
 # After TP1/TP2, park SL this many account-$ away from the TP (not told to channel).
 LOCK_USD_MARGIN = float(os.getenv("LOCK_USD_MARGIN", "3"))
 # Last-candle confirm gate. Stats showed candle-blocked SAFE setups were winners —
@@ -360,21 +372,47 @@ def expire_limit_hours():
     return min(EXPIRE_HOURS, max(floor_h, horizon_h * mult))
 
 
+def gold_setup_score(agree, streak, end_pips):
+    """
+    Journal-fitted gold score. Returns (score, parts) where parts explain each point.
+      agree 90%+ +2 · 75–90% −1 · <75% −2
+      early streak 2–3 +2 · 4/4 −3 (move already spent)
+      streak 0–1 with a 10–25 pip forecast −1
+    """
+    score = 0
+    parts = []
+    if agree >= 0.90:
+        score += 2
+        parts.append("agree90+ +2")
+    elif agree >= 0.75:
+        score -= 1
+        parts.append("agree75-90 -1")
+    else:
+        score -= 2
+        parts.append("agree<75 -2")
+    if streak >= GUARANTEED_STREAK:
+        score -= 3
+        parts.append(f"streak{streak} -3")
+    elif streak >= 2:
+        score += 2
+        parts.append(f"streak{streak} +2")
+    if streak <= 1 and 10 <= end_pips < 25:
+        score -= 1
+        parts.append("mid-move no-streak -1")
+    return score, parts
+
+
 def safe_mode_ok(analysis):
-    """
-    After a $ pause, next entry must be 'safer'.
-    Gold: core band (75–90%) — SAFE/GUARANTEED grades almost never fire.
-    Other symbols: SAFE or GUARANTEED grade.
-    """
+    """After a $ pause, next entry must be SAFE or GUARANTEED."""
     if not analysis or not analysis.get("grade"):
         return False
-    if is_gold():
+    if is_gold() and not GOLD_SCORE_GRADING:
         return (analysis.get("gold_band") or "") == "core"
     return analysis.get("grade") in ("SAFE", "GUARANTEED")
 
 
 def safe_mode_label(analysis=None):
-    if is_gold():
+    if is_gold() and not GOLD_SCORE_GRADING:
         if analysis:
             return f"core band (have {analysis.get('gold_band') or '—'})"
         return "core band (75–90% agree)"
@@ -529,7 +567,12 @@ def should_reverse(active, analysis):
         return True
     if new_g == old_g and new_agree >= old_agree + REVERSE_MIN_AGREE_EDGE:
         return True
-    if is_gold() and analysis.get("gold_band") == "core" and active.get("gold_band") != "core":
+    if (
+        is_gold()
+        and not GOLD_SCORE_GRADING
+        and analysis.get("gold_band") == "core"
+        and active.get("gold_band") != "core"
+    ):
         return True
     return False
 
@@ -1490,7 +1533,32 @@ def analyze(last_close, pred, last_candle):
     gold_band = None
     risk_tier = "normal"
     skip_reason = None
-    if is_gold():
+    gold_scored = False
+    if is_gold() and GOLD_SCORE_GRADING:
+        gold_scored = True
+        if GOLD_CORE_MIN <= agree <= GOLD_CORE_MAX:
+            gold_band = "core"
+        elif GOLD_SOFT_MIN <= agree < GOLD_CORE_MIN:
+            gold_band = "soft"
+        else:
+            gold_band = "outer"
+        end_pips = points_to_pips(abs(end_pts))
+        score, parts = gold_setup_score(agree, streak, end_pips)
+        reason += f" | score {score:+d} ({', '.join(parts)})"
+        if move <= 0 or rr < min_rr:
+            grade = None
+            skip_reason = "gold needs move + RR"
+        elif score >= GOLD_SCORE_GUARANTEED:
+            grade = "GUARANTEED"
+        elif score >= GOLD_SCORE_SAFE:
+            grade = "SAFE"
+        elif score >= GOLD_SCORE_RISKY and GOLD_SEND_RISKY:
+            grade = "RISKY"
+            risk_tier = "high"
+        else:
+            grade = None
+            skip_reason = f"gold score {score:+d} too low"
+    elif is_gold():
         if GOLD_CORE_MIN <= agree <= GOLD_CORE_MAX:
             gold_band = "core"  # 75–90%: push every setup
         elif GOLD_SOFT_MIN <= agree < GOLD_CORE_MIN:
@@ -1540,6 +1608,9 @@ def analyze(last_close, pred, last_candle):
             else:
                 skip_reason = "not strong enough"
         reason += f" | SKIP: {skip_reason}"
+    elif gold_scored:
+        skip_reason = None
+        reason += f" | {grade} ENTRY · {gold_band}"
     elif is_gold() and grade in ("SAFE", "GUARANTEED") and gold_band != "outer":
         if GOLD_SKIP_SAFE_GUARANTEED:
             skip_reason = f"gold {grade} skipped (journal weak)"
