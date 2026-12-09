@@ -183,10 +183,11 @@ NOTIFY_SKIPS = False
 HEARTBEAT_MINUTES = float(os.getenv("HEARTBEAT_MINUTES", "0"))  # 0 = no "still online" spam
 # After an SL, wait before the next entry (stops chase/revenge signals).
 COOLDOWN_MINUTES = float(os.getenv("COOLDOWN_MINUTES", "15"))
-# Consecutive realized $ losses → pause, then prefer SAFE/GUARANTEED for the next signal(s).
+# Consecutive realized $ losses → pause, then prefer a safer next entry.
 LOSS_PAUSE_USD = float(os.getenv("LOSS_PAUSE_USD", "7"))
 LOSS_PAUSE_MINUTES = float(os.getenv("LOSS_PAUSE_MINUTES", "30"))
-SAFE_MODE_AFTER_LOSS = int(os.getenv("SAFE_MODE_AFTER_LOSS", "1"))  # next N entries must be SAFE/GUARANTEED
+# Gold almost never grades SAFE/GUARANTEED — after pause require core band instead.
+SAFE_MODE_AFTER_LOSS = int(os.getenv("SAFE_MODE_AFTER_LOSS", "1"))
 # Win hype spam guard — only one short "booom" every N seconds (never on SL).
 HYPE_MIN_SECONDS = float(os.getenv("HYPE_MIN_SECONDS", "2700"))  # 45 min
 # Replace open trade only with a stronger OPPOSITE setup (not every contrary signal).
@@ -314,6 +315,7 @@ def choice_menu():
         "/stats — session stats (clearable)\n"
         "/statsall — all-time stats (kept forever)\n"
         "/clearstats — zero the session stats page\n"
+        "/clearpause — end $ loss pause / SAFE mode now\n"
         "/agree — agree-band performance (shadow)\n"
         "/nearmiss — SL near-misses (how close to TP)\n"
         "/trades — last sent trades\n"
@@ -358,10 +360,33 @@ def expire_limit_hours():
     return min(EXPIRE_HOURS, max(floor_h, horizon_h * mult))
 
 
+def safe_mode_ok(analysis):
+    """
+    After a $ pause, next entry must be 'safer'.
+    Gold: core band (75–90%) — SAFE/GUARANTEED grades almost never fire.
+    Other symbols: SAFE or GUARANTEED grade.
+    """
+    if not analysis or not analysis.get("grade"):
+        return False
+    if is_gold():
+        return (analysis.get("gold_band") or "") == "core"
+    return analysis.get("grade") in ("SAFE", "GUARANTEED")
+
+
+def safe_mode_label(analysis=None):
+    if is_gold():
+        if analysis:
+            return f"core band (have {analysis.get('gold_band') or '—'})"
+        return "core band (75–90% agree)"
+    if analysis:
+        return f"SAFE/GUARANTEED (have {analysis.get('grade')})"
+    return "SAFE/GUARANTEED"
+
+
 def note_trade_result_for_loss_usd(state, result_usd, outcome):
     """
     Track consecutive realized $ losses. At −LOSS_PAUSE_USD, pause LOSS_PAUSE_MINUTES
-    then require SAFE/GUARANTEED for the next SAFE_MODE_AFTER_LOSS signal(s).
+    then require a safer next entry (gold=core band; else SAFE/GUARANTEED).
     A win/flat resets the $ streak.
     """
     usd = float(result_usd or 0)
@@ -387,14 +412,14 @@ def note_trade_result_for_loss_usd(state, result_usd, outcome):
     state["streak_cooldown"] = True
     safe_n = max(0, SAFE_MODE_AFTER_LOSS)
     state["safe_mode_remaining"] = safe_n
+    after = safe_mode_label()
     send(
         f"⏸ ${abs(LOSS_PAUSE_USD):.0f} loss pause\n"
         f"{streak_n} losses in a row · {money(streak_usd)} "
         f"(limit −${LOSS_PAUSE_USD:.0f})\n"
         f"Last outcome: {outcome}\n"
         f"No new signals for ~{LOSS_PAUSE_MINUTES:.0f} min.\n"
-        f"After that: next {safe_n} signal(s) must be SAFE/GUARANTEED "
-        f"(RISKY withheld).\n"
+        f"After that: next {safe_n} signal(s) must be {after}.\n"
         f"Resumes after {until[:16]} UTC"
     )
     state["loss_streak_usd"] = 0.0
@@ -2702,6 +2727,17 @@ def poll_telegram_commands(state):
                 f"/stats now starts empty from this point.\n"
                 f"/statsall still has the full history."
             )
+        elif cmd in ("/clearpause", "/resumetrade", "/unpause"):
+            state["cooldown_until"] = None
+            state["streak_cooldown"] = False
+            state["safe_mode_remaining"] = 0
+            state["loss_streak_usd"] = 0.0
+            state["loss_streak_n"] = 0
+            save_state(state)
+            send(
+                "Pause cleared — scanning normal again.\n"
+                f"(was waiting for {safe_mode_label()})"
+            )
         elif cmd in ("/agree", "/bands", "/agreeband"):
             resolve_shadow_scans(state, force=True)
             send(agree_report_text())
@@ -3112,18 +3148,11 @@ def scan(state, allow_entry, allow_reverse=False):
     )
     taken = bool(a and a.get("grade") and (allow_entry or reverse))
     safe_left = int(state.get("safe_mode_remaining") or 0)
-    if (
-        taken
-        and allow_entry
-        and not reverse
-        and safe_left > 0
-        and (a.get("grade") or "") not in ("SAFE", "GUARANTEED")
-    ):
-        # After a $ loss pause: withhold RISKY until we push a safer setup once.
+    if taken and allow_entry and not reverse and safe_left > 0 and not safe_mode_ok(a):
+        # After a $ loss pause: next entry must be safer (gold=core; else SAFE grade).
         taken = False
         reason += (
-            f" (SAFE mode: need SAFE/GUARANTEED, have {a.get('grade')} — "
-            f"{safe_left} left)"
+            f" (SAFE mode: need {safe_mode_label(a)} — {safe_left} left)"
         )
     if a and a.get("grade") and not taken:
         reason += " (not sent: trade open or cooldown)"
@@ -3154,12 +3183,12 @@ def scan(state, allow_entry, allow_reverse=False):
                 f"Close the open {old_side} — stronger {a['side']} {a['grade']} replacing it.\n"
                 f"New signal follows."
             )
-        if allow_entry and not reverse and safe_left > 0 and a.get("grade") in ("SAFE", "GUARANTEED"):
+        if allow_entry and not reverse and safe_left > 0 and safe_mode_ok(a):
             state["safe_mode_remaining"] = max(0, safe_left - 1)
             preface = (
                 (preface + "\n") if preface else ""
             ) + (
-                f"🛡 SAFE mode entry ({a['grade']}) — "
+                f"🛡 SAFE mode entry ({a.get('grade')} / {a.get('gold_band') or '—'}) — "
                 f"{state['safe_mode_remaining']} safer push(es) left after this."
             )
         build_and_send_signal(state, a, reason, scan_id, preface=preface)
