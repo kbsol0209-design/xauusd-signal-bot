@@ -198,10 +198,10 @@ COOLDOWN_MINUTES = float(os.getenv("COOLDOWN_MINUTES", "15"))
 # Consecutive realized $ losses → pause, then prefer a safer next entry.
 LOSS_PAUSE_USD = float(os.getenv("LOSS_PAUSE_USD", "7"))
 LOSS_PAUSE_MINUTES = float(os.getenv("LOSS_PAUSE_MINUTES", "30"))
-# Gold almost never grades SAFE/GUARANTEED — after pause require core band instead.
-SAFE_MODE_AFTER_LOSS = int(os.getenv("SAFE_MODE_AFTER_LOSS", "1"))
 # Win hype spam guard — only one short "booom" every N seconds (never on SL).
 HYPE_MIN_SECONDS = float(os.getenv("HYPE_MIN_SECONDS", "2700"))  # 45 min
+# Reject a new signal if live price is already at/through SL, or this far toward SL.
+ENTRY_SL_ABORT_FRAC = float(os.getenv("ENTRY_SL_ABORT_FRAC", "0.5"))
 # Replace open trade only with a stronger OPPOSITE setup (not every contrary signal).
 ALLOW_REVERSE = os.getenv("ALLOW_REVERSE", "1").strip() not in ("0", "false", "False", "no")
 REVERSE_MIN_AGREE_EDGE = float(os.getenv("REVERSE_MIN_AGREE_EDGE", "0.10"))
@@ -327,7 +327,7 @@ def choice_menu():
         "/stats — session stats (clearable)\n"
         "/statsall — all-time stats (kept forever)\n"
         "/clearstats — zero the session stats page\n"
-        "/clearpause — end $ loss pause / SAFE mode now\n"
+        "/clearpause or /unpause — end $ loss pause now\n"
         "/agree — agree-band performance (shadow)\n"
         "/nearmiss — SL near-misses (how close to TP)\n"
         "/trades — last sent trades\n"
@@ -402,30 +402,46 @@ def gold_setup_score(agree, streak, end_pips):
     return score, parts
 
 
-def safe_mode_ok(analysis):
-    """After a $ pause, next entry must be SAFE or GUARANTEED."""
-    if not analysis or not analysis.get("grade"):
-        return False
-    if is_gold() and not GOLD_SCORE_GRADING:
-        return (analysis.get("gold_band") or "") == "core"
-    return analysis.get("grade") in ("SAFE", "GUARANTEED")
-
-
-def safe_mode_label(analysis=None):
-    if is_gold() and not GOLD_SCORE_GRADING:
-        if analysis:
-            return f"core band (have {analysis.get('gold_band') or '—'})"
-        return "core band (75–90% agree)"
-    if analysis:
-        return f"SAFE/GUARANTEED (have {analysis.get('grade')})"
-    return "SAFE/GUARANTEED"
+def live_entry_still_valid(side, entry, sl, bid, ask):
+    """
+    False if live price is already at/through SL, or has traveled ENTRY_SL_ABORT_FRAC
+    of the way from entry toward SL (stops instant SL spam after send).
+    """
+    try:
+        entry, sl = float(entry), float(sl)
+        bid, ask = float(bid), float(ask)
+    except (TypeError, ValueError):
+        return True, None
+    frac = max(0.0, min(1.0, ENTRY_SL_ABORT_FRAC))
+    if side == "BUY":
+        px = bid
+        if px <= sl:
+            return False, f"live bid {fmt(px)} already at/through SL {fmt(sl)}"
+        risk = entry - sl
+        if risk > 0 and (entry - px) >= risk * frac:
+            adv = abs(entry - px) / pip_size()
+            return False, (
+                f"live bid {fmt(px)} already {adv:.0f} pips against entry "
+                f"({frac:.0%} of SL distance)"
+            )
+    else:
+        px = ask
+        if px >= sl:
+            return False, f"live ask {fmt(px)} already at/through SL {fmt(sl)}"
+        risk = sl - entry
+        if risk > 0 and (px - entry) >= risk * frac:
+            adv = abs(px - entry) / pip_size()
+            return False, (
+                f"live ask {fmt(px)} already {adv:.0f} pips against entry "
+                f"({frac:.0%} of SL distance)"
+            )
+    return True, None
 
 
 def note_trade_result_for_loss_usd(state, result_usd, outcome):
     """
-    Track consecutive realized $ losses. At −LOSS_PAUSE_USD, pause LOSS_PAUSE_MINUTES
-    then require a safer next entry (gold=core band; else SAFE/GUARANTEED).
-    A win/flat resets the $ streak.
+    Track consecutive realized $ losses. At −LOSS_PAUSE_USD, pause LOSS_PAUSE_MINUTES.
+    Use /clearpause or /unpause anytime to resume early.
     """
     usd = float(result_usd or 0)
     if usd >= 0:
@@ -448,17 +464,15 @@ def note_trade_result_for_loss_usd(state, result_usd, outcome):
     ).isoformat()
     state["cooldown_until"] = until
     state["streak_cooldown"] = True
-    safe_n = max(0, SAFE_MODE_AFTER_LOSS)
-    state["safe_mode_remaining"] = safe_n
-    after = safe_mode_label()
+    state["safe_mode_remaining"] = 0
     send(
         f"⏸ ${abs(LOSS_PAUSE_USD):.0f} loss pause\n"
         f"{streak_n} losses in a row · {money(streak_usd)} "
         f"(limit −${LOSS_PAUSE_USD:.0f})\n"
         f"Last outcome: {outcome}\n"
         f"No new signals for ~{LOSS_PAUSE_MINUTES:.0f} min.\n"
-        f"After that: next {safe_n} signal(s) must be {after}.\n"
-        f"Resumes after {until[:16]} UTC"
+        f"Resumes after {until[:16]} UTC\n"
+        f"Unpause anytime: /clearpause or /unpause"
     )
     state["loss_streak_usd"] = 0.0
     state["loss_streak_n"] = 0
@@ -466,7 +480,7 @@ def note_trade_result_for_loss_usd(state, result_usd, outcome):
 
 
 def apply_post_close_cooldown(state, outcome, result_usd):
-    """Normal SL cooldown, or $ loss pause + SAFE mode if losses piled up."""
+    """Normal SL cooldown, or $ loss pause if losses piled up."""
     if note_trade_result_for_loss_usd(state, result_usd, outcome):
         return
     mins = 5 if outcome in ("TP2", "TP3", "TP2_LOCK", "TP1_LOCK") else COOLDOWN_MINUTES
@@ -1332,17 +1346,17 @@ GRADE_META = {
     "GUARANTEED": {
         "title": "GUARANTEED ENTRY",
         "mark": "🟢🟢",
-        "note": f"First {GUARANTEED_STREAK} forecast candles push the same way (still not a promise).",
+        "note": "Strong setup · Highest confidence grade",
     },
     "SAFE": {
         "title": "SAFE ENTRY",
         "mark": "🟡",
-        "note": "Solid setup. Normal risk.",
+        "note": "Solid setup · Normal risk",
     },
     "RISKY": {
         "title": "RISKY ENTRY",
         "mark": "🔴",
-        "note": "Weak / borderline. Smaller size or skip if unsure.",
+        "note": "Weak / borderline · Smaller size or skip if unsure",
     },
 }
 
@@ -1534,6 +1548,7 @@ def analyze(last_close, pred, last_candle):
     risk_tier = "normal"
     skip_reason = None
     gold_scored = False
+    gold_score = None
     if is_gold() and GOLD_SCORE_GRADING:
         gold_scored = True
         if GOLD_CORE_MIN <= agree <= GOLD_CORE_MAX:
@@ -1543,7 +1558,8 @@ def analyze(last_close, pred, last_candle):
         else:
             gold_band = "outer"
         end_pips = points_to_pips(abs(end_pts))
-        score, parts = gold_setup_score(agree, streak, end_pips)
+        gold_score, parts = gold_setup_score(agree, streak, end_pips)
+        score = gold_score
         reason += f" | score {score:+d} ({', '.join(parts)})"
         if move <= 0 or rr < min_rr:
             grade = None
@@ -1644,6 +1660,9 @@ def analyze(last_close, pred, last_candle):
         "streak": streak,
         "gold_band": gold_band,
         "risk_tier": risk_tier,
+        "gold_score": gold_score,
+        "candle_note": candle_note,
+        "pred_n": int(len(closes)),
     }
 
 
@@ -2108,7 +2127,7 @@ def _stats_outcome_counts(part):
 
 
 def _stats_grade_block(title_icon, title, part, with_usd=False):
-    """One grade section matching the SESSION REPORT layout."""
+    """One grade section matching the SESSION REPORT layout (plain Telegram text)."""
     n = len(part)
     if n == 0:
         return ""
@@ -2118,7 +2137,7 @@ def _stats_grade_block(title_icon, title, part, with_usd=False):
     avg = float(pips.mean()) if n else 0.0
     oc = _stats_outcome_counts(part)
     lines = [
-        f"<b>{title_icon} {title}</b>",
+        f"{title_icon} {title}",
         f"• Trades: {n}",
         f"• Win rate: {wr:.0f}%",
         f"• Average: {avg:+.0f} pips",
@@ -2127,7 +2146,7 @@ def _stats_grade_block(title_icon, title, part, with_usd=False):
         usd = float(part["result_usd"].astype(float).sum())
         lines.append(f"• Profit: {_stats_money(usd)}")
     lines.append("")
-    lines.append("<b>Trade outcomes:</b>")
+    lines.append("Trade outcomes:")
     lines.append(f"✅ TP3: {oc['tp3']}")
     lines.append(f"🔒 TP2: {oc['tp2']}")
     lines.append(f"🔒 TP1: {oc['tp1']}")
@@ -2148,7 +2167,7 @@ def _stats_scan_grade_block(title_icon, title, part):
     avg = float(pips.mean()) if n else 0.0
     oc = _stats_outcome_counts(part)
     return (
-        f"<b>{title_icon} {title}</b>\n"
+        f"{title_icon} {title}\n"
         f"• Trades: {n}\n"
         f"• Win rate: {wr:.0f}%\n"
         f"• Average: {avg:+.0f} pips\n\n"
@@ -2168,7 +2187,7 @@ def stats_text(state=None, all_time=False):
     """
     /stats     → session since last /clearstats (clearable page)
     /statsall  → full journal history for this symbol (never cleared by /clearstats)
-    HTML for Telegram.
+    Plain Telegram text (no HTML tags).
     """
     sym_sql, sym_params = journal_symbol_clause()
     cleared = get_stats_session_cleared_at()
@@ -2184,11 +2203,14 @@ def stats_text(state=None, all_time=False):
             f"SELECT * FROM scans WHERE source='live' AND {sym_sql}",
             sym_params,
         )
-        title = f"📈 <b>{pretty_symbol(SYMBOL)} — ALL-TIME REPORT</b>"
+        title = f"📈 {pretty_symbol(SYMBOL)} — ALL-TIME REPORT"
         when_line = (
-            f"🕒 <b>All-time book</b> · never cleared by /clearstats"
+            "🕒 All-time book · never cleared by /clearstats"
             if not cleared
-            else f"🕒 <b>All-time book</b> (session clear {_fmt_session_started(cleared)} does not affect this)"
+            else (
+                f"🕒 All-time book (session clear "
+                f"{_fmt_session_started(cleared)} does not affect this)"
+            )
         )
     else:
         if since is not None:
@@ -2201,7 +2223,7 @@ def stats_text(state=None, all_time=False):
                 f"SELECT * FROM scans WHERE source='live' AND {sym_sql} AND start_at >= %s",
                 sym_params + (since,),
             )
-            when_line = f"🕒 <b>Session started:</b> {_fmt_session_started(since)}"
+            when_line = f"🕒 Session started: {_fmt_session_started(since)}"
         else:
             trades = JOURNAL.fetch_df(
                 f"SELECT * FROM trades WHERE {sym_sql} AND outcome IS NOT NULL "
@@ -2212,8 +2234,8 @@ def stats_text(state=None, all_time=False):
                 f"SELECT * FROM scans WHERE source='live' AND {sym_sql}",
                 sym_params,
             )
-            when_line = "🕒 <b>Session started:</b> not cleared yet (full history)"
-        title = f"📊 <b>{pretty_symbol(SYMBOL)} — SESSION REPORT</b>"
+            when_line = "🕒 Session started: not cleared yet (full history)"
+        title = f"📊 {pretty_symbol(SYMBOL)} — SESSION REPORT"
 
     lines = [
         title,
@@ -2222,16 +2244,15 @@ def stats_text(state=None, all_time=False):
         when_line,
         f"🗄 Database: {JOURNAL.describe()}",
         "",
-        "📌 <code>/clearstats</code> — Reset stats",
-        "📈 <code>/statsall</code> — View all-time stats",
+        "📌 /clearstats — Reset stats",
+        "📈 /statsall — View all-time stats",
         "",
     ]
 
-    # Grading legend
     if is_gold() and GOLD_SCORE_GRADING:
         risky_note = "ON" if GOLD_SEND_RISKY else "Withheld"
         lines += [
-            "🏆 <b>SIGNAL GRADING</b>",
+            "🏆 SIGNAL GRADING",
             _STATS_RULE,
             f"🏆 GUARANTEED — Score ≥ {GOLD_SCORE_GUARANTEED}",
             f"🟢 SAFE — Score ≥ {GOLD_SCORE_SAFE}",
@@ -2241,7 +2262,7 @@ def stats_text(state=None, all_time=False):
         ]
     else:
         lines += [
-            "🏆 <b>SIGNAL GRADING</b>",
+            "🏆 SIGNAL GRADING",
             _STATS_RULE,
             "🏆 GUARANTEED",
             "🟢 SAFE",
@@ -2249,14 +2270,12 @@ def stats_text(state=None, all_time=False):
             "",
         ]
 
-    # Open trade snapshot (plain-friendly; keep short)
     if state and state.get("active"):
         lines.append(open_signal_stats_block(state.get("active")).rstrip())
         lines.append("")
 
-    # 1. Sent signals
     lines += [
-        "📤 <b>1. SENT SIGNALS</b>",
+        "📤 1. SENT SIGNALS",
         _STATS_RULE,
     ]
     if trades is None or trades.empty:
@@ -2269,30 +2288,25 @@ def stats_text(state=None, all_time=False):
         wr = 100.0 * (pips > 0).mean()
         usd = float(tdf["result_usd"].astype(float).sum()) if "result_usd" in tdf else 0.0
         lines += [
-            f"📊 Total trades: <b>{n}</b>",
-            f"✅ Win rate: <b>{wr:.0f}%</b>",
-            f"💰 Net profit: <b>{_stats_money(usd)}</b>",
+            f"📊 Total trades: {n}",
+            f"✅ Win rate: {wr:.0f}%",
+            f"💰 Net profit: {_stats_money(usd)}",
             "",
         ]
         for grade in ("GUARANTEED", "SAFE", "RISKY"):
             part = tdf[tdf["grade"] == grade] if "grade" in tdf.columns else tdf.iloc[0:0]
-            if part.empty and grade == "RISKY" and "grade" in tdf.columns:
-                # Older rows may be unlabeled — show unlabeled under RISKY only if no grades at all
-                pass
             block = _stats_grade_block(_GRADE_ICONS[grade], f"{grade} GRADE", part, with_usd=True)
             if block:
                 lines.append(block)
                 lines.append("")
-        # If nothing matched grades (legacy all-null), dump one total block
         if "grade" in tdf.columns and tdf["grade"].notna().sum() == 0:
             block = _stats_grade_block("🟡", "UNLABELED / LEGACY", tdf, with_usd=True)
             lines.append(block)
             lines.append("")
 
-    # 2. All scanned
     lines += [
-        "📡 <b>2. ALL SCANNED SIGNALS</b>",
-        "<i>Including skipped signals (shadow results)</i>",
+        "📡 2. ALL SCANNED SIGNALS",
+        "Including skipped signals (shadow results)",
         _STATS_RULE,
     ]
     if scans is None or scans.empty:
@@ -2300,10 +2314,14 @@ def stats_text(state=None, all_time=False):
     else:
         sdf = scans.copy()
         pending = int(sdf["outcome"].isna().sum()) if "outcome" in sdf.columns else 0
-        done = sdf[sdf["outcome"].notna() & (sdf["outcome"] != "UNRESOLVED")].copy() if "outcome" in sdf.columns else sdf.iloc[0:0]
+        done = (
+            sdf[sdf["outcome"].notna() & (sdf["outcome"] != "UNRESOLVED")].copy()
+            if "outcome" in sdf.columns
+            else sdf.iloc[0:0]
+        )
         lines += [
-            f"✅ Resolved: <b>{len(done)}</b>",
-            f"⏳ Still open: <b>{pending}</b>",
+            f"✅ Resolved: {len(done)}",
+            f"⏳ Still open: {pending}",
             "",
         ]
         if not done.empty:
@@ -2316,16 +2334,19 @@ def stats_text(state=None, all_time=False):
                     lines.append(block)
                     lines.append("")
 
-    # 3. Forecast agreement
     lines += [
-        "🎯 <b>3. FORECAST AGREEMENT</b>",
+        "🎯 3. FORECAST AGREEMENT",
         _STATS_RULE,
     ]
     if scans is None or scans.empty:
         lines.append("No resolved scans yet.")
     else:
         sdf = scans.copy()
-        done = sdf[sdf["outcome"].notna() & (sdf["outcome"] != "UNRESOLVED")].copy() if "outcome" in sdf.columns else sdf.iloc[0:0]
+        done = (
+            sdf[sdf["outcome"].notna() & (sdf["outcome"] != "UNRESOLVED")].copy()
+            if "outcome" in sdf.columns
+            else sdf.iloc[0:0]
+        )
         if done.empty:
             lines.append("No resolved scans yet.")
         else:
@@ -2357,8 +2378,8 @@ def stats_text(state=None, all_time=False):
 
     lines += [
         _STATS_RULE,
-        f"🔰 <b>{BRAND_NAME}</b>",
-        "<i>Automated Gold Signal Statistics</i>",
+        f"🔰 {BRAND_NAME}",
+        "Automated Gold Signal Statistics",
     ]
     return "\n".join(lines)
 
@@ -2704,49 +2725,94 @@ def timeframe_label():
 
 
 def owner_signal_message(sig):
-    """Private DM: clear card with lot + $ (not posted to channel)."""
+    """Private DM only — VIP ET card (channel keeps its own HTML format)."""
     grade = sig.get("grade") or "SAFE"
     meta = GRADE_META.get(grade, GRADE_META["SAFE"])
     side = sig["side"]
     sym = sig.get("symbol") or SYMBOL
     side_mark = "🟢" if side == "BUY" else "🔴"
+    grade_mark = {"GUARANTEED": "🟢🟢", "SAFE": "🟡", "RISKY": "🔴"}.get(grade, meta["mark"])
     lot = lot_of(sig)
     tp3 = sig.get("tp3", sig["tp2"])
-    tp1_usd = pnl_usd(sig["entry"], sig["tp1"], side, lot, sym)
-    tp2_usd = pnl_usd(sig["entry"], sig["tp2"], side, lot, sym)
-    tp3_usd = pnl_usd(sig["entry"], tp3, side, lot, sym)
-    sl_usd = pnl_usd(sig["entry"], sig["sl"], side, lot, sym)
+    tp1_usd = abs(pnl_usd(sig["entry"], sig["tp1"], side, lot, sym))
+    tp2_usd = abs(pnl_usd(sig["entry"], sig["tp2"], side, lot, sym))
+    tp3_usd = abs(pnl_usd(sig["entry"], tp3, side, lot, sym))
+    sl_usd = abs(pnl_usd(sig["entry"], sig["sl"], side, lot, sym))
     tp1_pips = pips_from_entry(sig, sig["tp1"])
     tp2_pips = pips_from_entry(sig, sig["tp2"])
     tp3_pips = pips_from_entry(sig, tp3)
     sl_pips = pips_from_entry(sig, sig["sl"])
-    marked = ""
+    band = (sig.get("gold_band") or "—").capitalize() if sig.get("gold_band") else "—"
+    risk_note = meta.get("note") or "Solid setup · Normal risk"
     if is_gold(sym) and GOLD_MARK_SAFE_GUARANTEED and grade in ("SAFE", "GUARANTEED"):
-        marked = "\n⚠️ Marked grade — size down if unsure.\n"
+        caution = "⚠️ Grade-based signal. Consider position risk carefully."
+    else:
+        caution = "⚠️ Manage risk. Not financial advice."
+
+    agree = float(sig.get("agree") or 0)
+    with_it = sig.get("with_it")
+    pred_n = sig.get("pred_n")
+    if with_it is not None and pred_n:
+        agree_txt = f"{agree:.0%} ({with_it}/{pred_n})"
+    else:
+        agree_txt = f"{agree:.0%}"
+    end_pips = sig.get("end_pips")
+    if end_pips is None and sig.get("end_pts") is not None:
+        end_pips = points_to_pips(sig["end_pts"], sym)
+    adverse_pips = sig.get("adverse_pips")
+    if adverse_pips is None and sig.get("adverse_pts") is not None:
+        adverse_pips = points_to_pips(sig["adverse_pts"], sym)
+    streak = sig.get("streak")
+    streak_txt = f"{streak}/{GUARANTEED_STREAK}" if streak is not None else "—"
+    score = sig.get("gold_score")
+    score_txt = f"{int(score):+d}" if score is not None else "—"
+    candle = sig.get("candle_note") or ("OFF" if not REQUIRE_CANDLE else "—")
+    rr = float(sig.get("rr") or 0)
+    tf = f"M{SIGNAL_TF_MIN} · {SIGNAL_TF_MIN} Minutes"
+
+    forecast_line = (
+        f"{'+' if (end_pips or 0) >= 0 else ''}{end_pips:.0f} Pips"
+        if end_pips is not None
+        else "—"
+    )
+    adverse_line = f"{adverse_pips:.0f} Pips" if adverse_pips is not None else "—"
+
     return (
-        f"{meta['mark']} {meta['title']}\n"
+        f"🔰 {BRAND_NAME}\n"
+        f"{_STATS_RULE}\n\n"
+        f"{grade_mark} {grade} ENTRY\n"
         f"{side_mark} {side} {pretty_symbol(sym)}\n"
-        f"⏱ {timeframe_label()}\n"
-        f"{meta['note']}"
-        f"{marked}\n"
-        f"📊 Why\n{sig.get('reason') or '—'}\n\n"
-        f"📦 Size\n"
-        f"Lot {lot:.2f}  ({grade}"
-        f"{(' · ' + str(sig.get('gold_band'))) if sig.get('gold_band') else ''}"
-        f"{(' · risk ' + str(sig.get('risk_tier'))) if sig.get('risk_tier') and sig.get('risk_tier') not in ('normal', 'core') else ''}"
-        f" · SAFE base {LOT_SIZE:.2f})\n\n"
-        f"📍 ENTRY: {fmt(sig['entry'])}\n"
-        f"🛑 STOP LOSS: {fmt(sig['sl'])}\n"
-        f"   −{sl_pips:.0f} pips\n"
-        f"   risk {money(sl_usd)}\n\n"
-        f"🎯 TAKE PROFIT:\n"
-        f"- TP1: {fmt(sig['tp1'])}\n"
-        f"  +{tp1_pips:.0f} pips · {money(tp1_usd)}\n"
-        f"- TP2: {fmt(sig['tp2'])}\n"
-        f"  +{tp2_pips:.0f} pips · {money(tp2_usd)}\n"
-        f"- TP3: {fmt(tp3)}\n"
-        f"  +{tp3_pips:.0f} pips · {money(tp3_usd)}\n\n"
-        f"Plan: hold to TP3 or SL. Bot monitors live."
+        f"⏱ Timeframe: {tf}\n\n"
+        f"{risk_note}\n"
+        f"{caution}\n\n"
+        f"📍 TRADE DETAILS\n"
+        f"{_STATS_RULE}\n"
+        f"🎯 Entry: {fmt(sig['entry'])}\n"
+        f"🛑 Stop Loss: {fmt(sig['sl'])}\n"
+        f"📉 Risk: {sl_pips:.0f} Pips · ${sl_usd:.2f}\n\n"
+        f"💰 TAKE PROFIT TARGETS\n"
+        f"{_STATS_RULE}\n"
+        f"🟢 TP1: {fmt(sig['tp1'])} · +{tp1_pips:.0f} Pips · +${tp1_usd:.2f}\n"
+        f"🟢 TP2: {fmt(sig['tp2'])} · +{tp2_pips:.0f} Pips · +${tp2_usd:.2f}\n"
+        f"🟢 TP3: {fmt(tp3)} · +{tp3_pips:.0f} Pips · +${tp3_usd:.2f}\n\n"
+        f"📦 POSITION SIZE\n"
+        f"Lot Size: {lot:.2f}\n"
+        f"Grade: {grade} · {band}\n\n"
+        f"🧠 MARKET ANALYSIS\n"
+        f"{_STATS_RULE}\n"
+        f"• Kronos forecast: {forecast_line}\n"
+        f"• Forecast agreement: {agree_txt}\n"
+        f"• Streak: {streak_txt}\n"
+        f"• Adverse movement: {adverse_line}\n"
+        f"• Risk/Reward: 1:{rr:.2f}\n"
+        f"• Signal score: {score_txt}\n"
+        f"• Candle confirmation: {candle}\n\n"
+        f"📡 TRADE MANAGEMENT\n"
+        f"Plan: TP3 or SL\n"
+        f"Bot monitors the trade live.\n\n"
+        f"{_STATS_RULE}\n"
+        f"🔰 {BRAND_NAME}\n"
+        f"Trade Smart. Trade With Confidence."
     )
 
 
@@ -3066,21 +3132,17 @@ def poll_telegram_commands(state):
             send(f"Last scan on {SYMBOL} M{SIGNAL_TF_MIN}:\n{last}")
         elif cmd in ("/stats", "/journal", "/db"):
             resolve_shadow_scans(state, force=True)
-            send_to(CHAT_ID, stats_text(state=state, all_time=False), parse_mode="HTML")
+            send(stats_text(state=state, all_time=False))
         elif cmd in ("/statsall", "/allstats", "/statsfull"):
             resolve_shadow_scans(state, force=True)
-            send_to(CHAT_ID, stats_text(state=state, all_time=True), parse_mode="HTML")
+            send(stats_text(state=state, all_time=True))
         elif cmd in ("/clearstats", "/statsreset", "/resetstats"):
             when = clear_stats_session()
-            send_to(
-                CHAT_ID,
-                (
-                    f"🧹 <b>Session stats cleared</b>\n"
-                    f"🕒 {_fmt_session_started(when)}\n\n"
-                    f"📊 <code>/stats</code> now starts empty from this point.\n"
-                    f"📈 <code>/statsall</code> still has the full history."
-                ),
-                parse_mode="HTML",
+            send(
+                f"🧹 Session stats cleared\n"
+                f"🕒 {_fmt_session_started(when)}\n\n"
+                f"📊 /stats now starts empty from this point.\n"
+                f"📈 /statsall still has the full history."
             )
         elif cmd in ("/clearpause", "/resumetrade", "/unpause"):
             state["cooldown_until"] = None
@@ -3089,10 +3151,7 @@ def poll_telegram_commands(state):
             state["loss_streak_usd"] = 0.0
             state["loss_streak_n"] = 0
             save_state(state)
-            send(
-                "Pause cleared — scanning normal again.\n"
-                f"(was waiting for {safe_mode_label()})"
-            )
+            send("▶️ Pause cleared — scanning normal again.")
         elif cmd in ("/agree", "/bands", "/agreeband"):
             resolve_shadow_scans(state, force=True)
             send(agree_report_text())
@@ -3415,10 +3474,28 @@ def build_and_send_signal(state, a, reason, scan_id, preface=None):
             level_pts["tp2_points"] * 1.5,
             level_pts["tp2_points"] + level_pts["tp1_points"],
         )
+    levels = make_levels(side, entry, level_pts)
+    # Fresh quote — abort if price already ate the SL (stops same-minute entry+SL spam).
+    try:
+        bid2, ask2 = latest_price()
+    except Exception:
+        bid2, ask2 = bid, ask
+    ok, why = live_entry_still_valid(side, entry, levels["sl"], bid2, ask2)
+    if not ok:
+        state["last_skip"] = f"{reason} | ABORT SEND: {why}"
+        log.info("abort send %s %s: %s", side, grade, why)
+        send(
+            f"⏭ Skipped send — live price already against the setup\n"
+            f"{side} {pretty_symbol(SYMBOL)} {grade}\n"
+            f"{why}"
+        )
+        return None
+    entry = ask2 if side == "BUY" else bid2
+    levels = make_levels(side, entry, level_pts)
     sig = {
         "side": side,
         "entry": entry,
-        **make_levels(side, entry, level_pts),
+        **levels,
         "time": now.isoformat(),
         "start": (now.floor("min") + pd.Timedelta(minutes=1)).isoformat(),
         "status": "open",
@@ -3434,6 +3511,13 @@ def build_and_send_signal(state, a, reason, scan_id, preface=None):
         "gold_band": a.get("gold_band"),
         "risk_tier": risk_tier,
         "scan_id": scan_id,
+        "streak": a.get("streak"),
+        "with_it": a.get("with_it"),
+        "pred_n": a.get("pred_n"),
+        "end_pts": a.get("end_pts"),
+        "adverse_pts": a.get("adverse_pts"),
+        "gold_score": a.get("gold_score"),
+        "candle_note": a.get("candle_note"),
     }
     JOURNAL.open_trade(sig)
     if preface:
@@ -3502,13 +3586,6 @@ def scan(state, allow_entry, allow_reverse=False):
         a and a.get("grade") and active and allow_reverse and should_reverse(active, a)
     )
     taken = bool(a and a.get("grade") and (allow_entry or reverse))
-    safe_left = int(state.get("safe_mode_remaining") or 0)
-    if taken and allow_entry and not reverse and safe_left > 0 and not safe_mode_ok(a):
-        # After a $ loss pause: next entry must be safer (gold=core; else SAFE grade).
-        taken = False
-        reason += (
-            f" (SAFE mode: need {safe_mode_label(a)} — {safe_left} left)"
-        )
     if a and a.get("grade") and not taken:
         reason += " (not sent: trade open or cooldown)"
     if reverse:
@@ -3538,15 +3615,16 @@ def scan(state, allow_entry, allow_reverse=False):
                 f"Close the open {old_side} — stronger {a['side']} {a['grade']} replacing it.\n"
                 f"New signal follows."
             )
-        if allow_entry and not reverse and safe_left > 0 and safe_mode_ok(a):
-            state["safe_mode_remaining"] = max(0, safe_left - 1)
-            preface = (
-                (preface + "\n") if preface else ""
-            ) + (
-                f"🛡 SAFE mode entry ({a.get('grade')} / {a.get('gold_band') or '—'}) — "
-                f"{state['safe_mode_remaining']} safer push(es) left after this."
-            )
-        build_and_send_signal(state, a, reason, scan_id, preface=preface)
+        built = build_and_send_signal(state, a, reason, scan_id, preface=preface)
+        if built is None and a:
+            # Live-price abort — mark scan as not taken for honesty.
+            try:
+                JOURNAL.safe(
+                    "UPDATE scans SET taken=%s WHERE id=%s",
+                    (False, scan_id),
+                )
+            except Exception:
+                pass
     # Skips stay in logs only — no Telegram spam every M5 candle.
     save_state(state)
 
