@@ -379,6 +379,30 @@ def expire_limit_hours():
     return min(EXPIRE_HOURS, max(floor_h, horizon_h * mult))
 
 
+def gold_setup_score_v2(agree, streak, end_pips):
+    """
+    Previous gold score (pre-v3). Kept for /stats what-if compare.
+      agree 90%+ +2 · 75–90% −1 · <75% −2
+      streak 2–3 +2 · streak ≥4 −3
+      streak 0–1 with 10–25 pip forecast −1
+    """
+    score = 0
+    if agree >= 0.90:
+        score += 2
+    elif agree >= 0.75:
+        score -= 1
+    else:
+        score -= 2
+    st = int(streak or 0)
+    if st >= GUARANTEED_STREAK:
+        score -= 3
+    elif st >= 2:
+        score += 2
+    if st <= 1 and 10 <= float(end_pips or 0) < 25:
+        score -= 1
+    return score
+
+
 def gold_setup_score(
     agree,
     streak,
@@ -429,6 +453,33 @@ def gold_setup_score(
         score += 1
         parts.append("reverse+streak +1")
     return score, parts
+
+
+def _grade_old_band(agree, streak, move, rr, min_rr=2.0):
+    """Pre-score gold band: core/soft SAFE, outer skipped."""
+    try:
+        agree = float(agree)
+        streak = int(streak or 0)
+        move = float(move or 0)
+        rr = float(rr or 0)
+    except (TypeError, ValueError):
+        return None
+    if move <= 0 or rr < min_rr:
+        return None
+    if 0.75 <= agree <= 0.90:
+        return "SAFE"
+    if 0.60 <= agree < 0.75:
+        return "SAFE" if streak >= 2 else None
+    return None
+
+
+def _scan_result_usd_01(result_pts, symbol=None):
+    """Shadow P/L at 0.01 lot from scan result_pts."""
+    try:
+        pts = float(result_pts)
+    except (TypeError, ValueError):
+        return 0.0
+    return pts * POINT * usd_per_price_per_lot(symbol or SYMBOL) * 0.01
 
 
 def live_entry_still_valid(side, entry, sl, bid, ask):
@@ -2434,10 +2485,125 @@ def stats_text(state=None, all_time=False):
             if not any_band:
                 lines.append("No agree-band data yet.")
 
+    if is_gold() and GOLD_SCORE_GRADING:
+        lines.append(_grading_whatif_block(scans))
+
     lines += [
         _STATS_RULE,
         f"🔰 {BRAND_NAME}",
         "Automated Gold Signal Statistics",
+    ]
+    return "\n".join(lines)
+
+
+def _grading_whatif_block(scans):
+    """
+    Bottom of /stats: shadow P/L if each grading system had taken every
+    matching resolved scan @ 0.01 lot (overlapping bars — not sequential).
+    """
+    lines = [
+        "",
+        "📉 4. GRADING WHAT-IF",
+        "If each system took every matching scan @ 0.01 lot",
+        "(shadow · overlapping bars · not live fills)",
+        _STATS_RULE,
+    ]
+    if scans is None or scans.empty:
+        lines.append("No resolved scans yet.")
+        return "\n".join(lines)
+
+    sdf = scans.copy()
+    done = (
+        sdf[sdf["outcome"].notna() & (sdf["outcome"] != "UNRESOLVED")].copy()
+        if "outcome" in sdf.columns
+        else sdf.iloc[0:0]
+    )
+    if done.empty:
+        lines.append("No resolved scans yet.")
+        return "\n".join(lines)
+
+    streak_col = done["streak"] if "streak" in done.columns else None
+    rows = []
+    for _, r in done.iterrows():
+        try:
+            agree = float(r.get("agree") or 0)
+            end_pts = float(r.get("end_pts") or 0)
+            move = float(r.get("move_pts") or abs(end_pts))
+            rr = float(r.get("rr") or 0)
+            sl_pts = float(r.get("sl_points") or 0)
+            usd = _scan_result_usd_01(r.get("result_pts"))
+        except (TypeError, ValueError):
+            continue
+        end_pips = points_to_pips(abs(end_pts))
+        sl_pips = points_to_pips(sl_pts)
+        st = 0
+        if streak_col is not None and pd.notna(r.get("streak")):
+            try:
+                st = int(r.get("streak"))
+            except (TypeError, ValueError):
+                st = 0
+        hour_utc = None
+        for key in ("bar_time", "start_at"):
+            ts = r.get(key)
+            if ts is None or (isinstance(ts, float) and pd.isna(ts)):
+                continue
+            try:
+                ts = pd.Timestamp(ts)
+                if ts.tzinfo is None:
+                    ts = ts.tz_localize("UTC")
+                else:
+                    ts = ts.tz_convert("UTC")
+                hour_utc = int(ts.hour)
+                break
+            except Exception:
+                continue
+
+        v3, _ = gold_setup_score(
+            agree, st, end_pips, rr=rr, sl_pips=sl_pips, hour_utc=hour_utc
+        )
+        v2 = gold_setup_score_v2(agree, st, end_pips)
+        band = _grade_old_band(agree, st, move, rr, min_rr=2.0)
+
+        g_v3 = (
+            "GUARANTEED"
+            if v3 >= GOLD_SCORE_GUARANTEED
+            else ("SAFE" if v3 >= GOLD_SCORE_SAFE else None)
+        )
+        g_prev = "GUARANTEED" if v2 >= 4 else ("SAFE" if v2 >= 2 else None)
+        g_flat = "SAFE" if v2 >= 1 else None  # brief SAFE≥1 push on old score
+        rows.append(
+            {
+                "usd": usd,
+                "win": usd > 0,
+                "v3": g_v3,
+                "prev": g_prev,
+                "flat": g_flat,
+                "band": band,
+            }
+        )
+
+    if not rows:
+        lines.append("No resolvable scans for compare.")
+        return "\n".join(lines)
+
+    df = pd.DataFrame(rows)
+
+    def _line(label, mark, col):
+        part = df[df[col].notna()]
+        if part.empty:
+            return f"{mark} {label}: no signals"
+        n = len(part)
+        wr = 100.0 * part["win"].mean()
+        usd = float(part["usd"].sum())
+        return f"{mark} {label}: {n} sig · {wr:.0f}% · {_stats_money(usd)}"
+
+    lines += [
+        _line("v3 NOW (SAFE≥1 / GUAR≥3)", "✅", "v3"),
+        _line("Prev score (SAFE≥2 / GUAR≥4)", "📎", "prev"),
+        _line("Old score SAFE≥1 push", "📎", "flat"),
+        _line("Old band (core/soft only)", "📎", "band"),
+        "",
+        "Streak missing on most skips → treated as 0.",
     ]
     return "\n".join(lines)
 
