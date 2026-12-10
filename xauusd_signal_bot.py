@@ -175,10 +175,15 @@ GOLD_SCORE_GRADING = os.getenv("GOLD_SCORE_GRADING", "1").strip() not in (
     "0", "false", "False", "no",
 )
 GOLD_SCORE_GUARANTEED = int(os.getenv("GOLD_SCORE_GUARANTEED", "4"))
-GOLD_SCORE_SAFE = int(os.getenv("GOLD_SCORE_SAFE", "2"))
+# Session data: SAFE carried P/L; open the gate so more score+1 setups send as SAFE.
+GOLD_SCORE_SAFE = int(os.getenv("GOLD_SCORE_SAFE", "1"))
 GOLD_SCORE_RISKY = int(os.getenv("GOLD_SCORE_RISKY", "0"))
-# RISKY (score 0–1) lost in every journal slice — withheld unless turned on.
+# RISKY withheld unless turned on.
 GOLD_SEND_RISKY = os.getenv("GOLD_SEND_RISKY", "0").strip() not in (
+    "0", "false", "False", "no",
+)
+# Label score≥GUARANTEED as SAFE too (same lot / less “GUARANTEED” overconfidence).
+GOLD_GUARANTEED_AS_SAFE = os.getenv("GOLD_GUARANTEED_AS_SAFE", "1").strip() not in (
     "0", "false", "False", "no",
 )
 # After TP1/TP2, park SL this many account-$ away from the TP (not told to channel).
@@ -211,8 +216,9 @@ MOVE_SL_TO_TP1_AFTER_TP1 = os.getenv("MOVE_SL_TO_TP1_AFTER_TP1", "1").strip() no
     "0", "false", "False", "no",
 )
 # Base lot = SAFE size. GUARANTEED / RISKY scale from this (Exness usually 0.01 steps).
-LOT_SIZE = float(os.getenv("LOT_SIZE", "0.02"))
-LOT_MULT_GUARANTEED = float(os.getenv("LOT_MULT_GUARANTEED", "1.5"))
+LOT_SIZE = float(os.getenv("LOT_SIZE", "0.01"))
+# Same size as SAFE — no 0.02 bump on GUARANTEED (session GUARANTEED bled).
+LOT_MULT_GUARANTEED = float(os.getenv("LOT_MULT_GUARANTEED", "1.0"))
 LOT_MULT_SAFE = float(os.getenv("LOT_MULT_SAFE", "1.0"))
 LOT_MULT_RISKY = float(os.getenv("LOT_MULT_RISKY", "0.5"))
 LOT_MIN = float(os.getenv("LOT_MIN", "0.01"))
@@ -1565,7 +1571,8 @@ def analyze(last_close, pred, last_candle):
             grade = None
             skip_reason = "gold needs move + RR"
         elif score >= GOLD_SCORE_GUARANTEED:
-            grade = "GUARANTEED"
+            # Session: GUARANTEED underperformed — send as SAFE (same lot, more SAFE pushes).
+            grade = "SAFE" if GOLD_GUARANTEED_AS_SAFE else "GUARANTEED"
         elif score >= GOLD_SCORE_SAFE:
             grade = "SAFE"
         elif score >= GOLD_SCORE_RISKY and GOLD_SEND_RISKY:
@@ -2251,11 +2258,19 @@ def stats_text(state=None, all_time=False):
 
     if is_gold() and GOLD_SCORE_GRADING:
         risky_note = "ON" if GOLD_SEND_RISKY else "Withheld"
+        if GOLD_GUARANTEED_AS_SAFE:
+            grade_lines = [
+                f"🟢 SAFE — Score ≥ {GOLD_SCORE_SAFE} (incl. score ≥ {GOLD_SCORE_GUARANTEED})",
+            ]
+        else:
+            grade_lines = [
+                f"🏆 GUARANTEED — Score ≥ {GOLD_SCORE_GUARANTEED}",
+                f"🟢 SAFE — Score ≥ {GOLD_SCORE_SAFE}",
+            ]
         lines += [
             "🏆 SIGNAL GRADING",
             _STATS_RULE,
-            f"🏆 GUARANTEED — Score ≥ {GOLD_SCORE_GUARANTEED}",
-            f"🟢 SAFE — Score ≥ {GOLD_SCORE_SAFE}",
+            *grade_lines,
             f"🟡 RISKY — Score ≥ {GOLD_SCORE_RISKY} ({risky_note})",
             "⏭ SKIP — Below threshold",
             "",
