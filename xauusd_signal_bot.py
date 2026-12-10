@@ -169,23 +169,24 @@ GOLD_MARK_SAFE_GUARANTEED = os.getenv("GOLD_MARK_SAFE_GUARANTEED", "1").strip() 
 GOLD_SKIP_SAFE_GUARANTEED = os.getenv("GOLD_SKIP_SAFE_GUARANTEED", "0").strip() not in (
     "0", "false", "False", "no",
 )
-# Gold score grading (from journal: 90%+ agree with a 2–3 bar early streak wins most;
-# 75–90% agree, 4/4 streaks and mid-size moves without a streak lose). 0 = old band rules.
+# Gold v3 score grading (journal Dec 7–10). 0 = old agree-band rules.
 GOLD_SCORE_GRADING = os.getenv("GOLD_SCORE_GRADING", "1").strip() not in (
     "0", "false", "False", "no",
 )
-GOLD_SCORE_GUARANTEED = int(os.getenv("GOLD_SCORE_GUARANTEED", "4"))
-# Session data: SAFE carried P/L; open the gate so more score+1 setups send as SAFE.
+# v3 tiers: TOP/GUARANTEED ≥3 · SAFE ≥1 · RISKY ≥0 (off by default).
+GOLD_SCORE_GUARANTEED = int(os.getenv("GOLD_SCORE_GUARANTEED", "3"))
 GOLD_SCORE_SAFE = int(os.getenv("GOLD_SCORE_SAFE", "1"))
 GOLD_SCORE_RISKY = int(os.getenv("GOLD_SCORE_RISKY", "0"))
 # RISKY withheld unless turned on.
 GOLD_SEND_RISKY = os.getenv("GOLD_SEND_RISKY", "0").strip() not in (
     "0", "false", "False", "no",
 )
-# Label score≥GUARANTEED as SAFE too (same lot / less “GUARANTEED” overconfidence).
-GOLD_GUARANTEED_AS_SAFE = os.getenv("GOLD_GUARANTEED_AS_SAFE", "1").strip() not in (
+# Keep GUARANTEED label for top tier (v3 TOP). Set 1 to flatten all to SAFE.
+GOLD_GUARANTEED_AS_SAFE = os.getenv("GOLD_GUARANTEED_AS_SAFE", "0").strip() not in (
     "0", "false", "False", "no",
 )
+# Gold reverse only when effective score ≥ this (incl. reverse streak bonus).
+GOLD_REVERSE_MIN_SCORE = int(os.getenv("GOLD_REVERSE_MIN_SCORE", str(GOLD_SCORE_GUARANTEED)))
 # After TP1/TP2, park SL this many account-$ away from the TP (not told to channel).
 LOCK_USD_MARGIN = float(os.getenv("LOCK_USD_MARGIN", "3"))
 # Last-candle confirm gate. Stats showed candle-blocked SAFE setups were winners —
@@ -378,33 +379,55 @@ def expire_limit_hours():
     return min(EXPIRE_HOURS, max(floor_h, horizon_h * mult))
 
 
-def gold_setup_score(agree, streak, end_pips):
+def gold_setup_score(
+    agree,
+    streak,
+    end_pips,
+    rr=None,
+    sl_pips=None,
+    hour_utc=None,
+    is_reverse=False,
+):
     """
-    Journal-fitted gold score. Returns (score, parts) where parts explain each point.
-      agree 90%+ +2 · 75–90% −1 · <75% −2
-      early streak 2–3 +2 · 4/4 −3 (move already spent)
-      streak 0–1 with a 10–25 pip forecast −1
+    Gold v3 score (fitted on journal + shadow, held on Dec 9–10 split).
+      agree ≥95% +1
+      RR > 2.01 +1
+      forecast 15–40 pips −1 (dead zone)
+      Asia 00–05 UTC +1
+      SL ≤ 25 pips +1
+      early streak 3 +2 · streak 2 +1 · streak ≥5 −2
+      reverse entry with streak ≥2 +1
     """
     score = 0
     parts = []
-    if agree >= 0.90:
-        score += 2
-        parts.append("agree90+ +2")
-    elif agree >= 0.75:
+    if agree >= 0.95:
+        score += 1
+        parts.append("agree95+ +1")
+    if rr is not None and float(rr) > 2.01:
+        score += 1
+        parts.append("rr>2 +1")
+    if end_pips is not None and 15 < float(end_pips) < 40:
         score -= 1
-        parts.append("agree75-90 -1")
-    else:
+        parts.append("endp15-40 -1")
+    if hour_utc is not None and 0 <= int(hour_utc) <= 5:
+        score += 1
+        parts.append("asia00-05 +1")
+    if sl_pips is not None and float(sl_pips) <= 25:
+        score += 1
+        parts.append("sl<=25 +1")
+    st = int(streak or 0)
+    if st == 3:
+        score += 2
+        parts.append("streak3 +2")
+    elif st == 2:
+        score += 1
+        parts.append("streak2 +1")
+    elif st >= 5:
         score -= 2
-        parts.append("agree<75 -2")
-    if streak >= GUARANTEED_STREAK:
-        score -= 3
-        parts.append(f"streak{streak} -3")
-    elif streak >= 2:
-        score += 2
-        parts.append(f"streak{streak} +2")
-    if streak <= 1 and 10 <= end_pips < 25:
-        score -= 1
-        parts.append("mid-move no-streak -1")
+        parts.append(f"streak{st} -2")
+    if is_reverse and st >= 2:
+        score += 1
+        parts.append("reverse+streak +1")
     return score, parts
 
 
@@ -572,6 +595,8 @@ def should_reverse(active, analysis):
     """
     Flip only for a clearly stronger OPPOSITE setup.
     Same-direction adds are never stacked. No flip after TP2.
+    Gold v3: only reverse when effective score ≥ GOLD_REVERSE_MIN_SCORE
+    (base score + reverse streak bonus).
     """
     if not ALLOW_REVERSE or not active or not analysis or not analysis.get("grade"):
         return False
@@ -579,6 +604,14 @@ def should_reverse(active, analysis):
         return False
     if active.get("tp2_hit"):
         return False
+    if is_gold() and GOLD_SCORE_GRADING:
+        base = analysis.get("gold_score")
+        if base is None:
+            return False
+        st = int(analysis.get("streak") or 0)
+        effective = int(base) + (1 if st >= 2 else 0)
+        if effective < GOLD_REVERSE_MIN_SCORE:
+            return False
     new_g = GRADE_RANK.get(analysis["grade"], 0)
     old_g = GRADE_RANK.get(active.get("grade"), 0)
     new_agree = float(analysis.get("agree") or 0)
@@ -1564,14 +1597,23 @@ def analyze(last_close, pred, last_candle):
         else:
             gold_band = "outer"
         end_pips = points_to_pips(abs(end_pts))
-        gold_score, parts = gold_setup_score(agree, streak, end_pips)
+        sl_pips = points_to_pips(sl_pts)
+        hour_utc = int(pd.Timestamp.now(tz="UTC").hour)
+        gold_score, parts = gold_setup_score(
+            agree,
+            streak,
+            end_pips,
+            rr=rr,
+            sl_pips=sl_pips,
+            hour_utc=hour_utc,
+            is_reverse=False,
+        )
         score = gold_score
         reason += f" | score {score:+d} ({', '.join(parts)})"
         if move <= 0 or rr < min_rr:
             grade = None
             skip_reason = "gold needs move + RR"
         elif score >= GOLD_SCORE_GUARANTEED:
-            # Session: GUARANTEED underperformed — send as SAFE (same lot, more SAFE pushes).
             grade = "SAFE" if GOLD_GUARANTEED_AS_SAFE else "GUARANTEED"
         elif score >= GOLD_SCORE_SAFE:
             grade = "SAFE"
@@ -2260,7 +2302,7 @@ def stats_text(state=None, all_time=False):
         risky_note = "ON" if GOLD_SEND_RISKY else "Withheld"
         if GOLD_GUARANTEED_AS_SAFE:
             grade_lines = [
-                f"🟢 SAFE — Score ≥ {GOLD_SCORE_SAFE} (incl. score ≥ {GOLD_SCORE_GUARANTEED})",
+                f"🟢 SAFE — Score ≥ {GOLD_SCORE_SAFE} (incl. ≥ {GOLD_SCORE_GUARANTEED})",
             ]
         else:
             grade_lines = [
@@ -2268,10 +2310,11 @@ def stats_text(state=None, all_time=False):
                 f"🟢 SAFE — Score ≥ {GOLD_SCORE_SAFE}",
             ]
         lines += [
-            "🏆 SIGNAL GRADING",
+            "🏆 SIGNAL GRADING (v3)",
             _STATS_RULE,
             *grade_lines,
             f"🟡 RISKY — Score ≥ {GOLD_SCORE_RISKY} ({risky_note})",
+            f"🔁 Reverse only if score ≥ {GOLD_REVERSE_MIN_SCORE}",
             "⏭ SKIP — Below threshold",
             "",
         ]
