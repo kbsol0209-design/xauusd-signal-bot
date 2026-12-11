@@ -169,24 +169,34 @@ GOLD_MARK_SAFE_GUARANTEED = os.getenv("GOLD_MARK_SAFE_GUARANTEED", "1").strip() 
 GOLD_SKIP_SAFE_GUARANTEED = os.getenv("GOLD_SKIP_SAFE_GUARANTEED", "0").strip() not in (
     "0", "false", "False", "no",
 )
-# Gold v3 score grading (journal Dec 7–10). 0 = old agree-band rules.
+# Gold v3 score grading. 0 = old agree-band rules.
+# Dec 11 bleed: streak≤1 / score1 / Asia+SL bonuses over-graded junk → tighten.
 GOLD_SCORE_GRADING = os.getenv("GOLD_SCORE_GRADING", "1").strip() not in (
     "0", "false", "False", "no",
 )
-# v3 tiers: TOP/GUARANTEED ≥3 · SAFE ≥1 · RISKY ≥0 (off by default).
+# v3 tiers: GUARANTEED ≥3 · SAFE ≥2 · RISKY ≥0 (off by default).
 GOLD_SCORE_GUARANTEED = int(os.getenv("GOLD_SCORE_GUARANTEED", "3"))
-GOLD_SCORE_SAFE = int(os.getenv("GOLD_SCORE_SAFE", "1"))
+GOLD_SCORE_SAFE = int(os.getenv("GOLD_SCORE_SAFE", "2"))
 GOLD_SCORE_RISKY = int(os.getenv("GOLD_SCORE_RISKY", "0"))
+# Hard gate: never send gold without this early streak (streak 1 was −$54 post-v3).
+GOLD_MIN_STREAK = int(os.getenv("GOLD_MIN_STREAK", "2"))
 # RISKY withheld unless turned on.
 GOLD_SEND_RISKY = os.getenv("GOLD_SEND_RISKY", "0").strip() not in (
     "0", "false", "False", "no",
 )
-# Keep GUARANTEED label for top tier (v3 TOP). Set 1 to flatten all to SAFE.
+# Keep GUARANTEED label for top tier. Set 1 to flatten all to SAFE.
 GOLD_GUARANTEED_AS_SAFE = os.getenv("GOLD_GUARANTEED_AS_SAFE", "0").strip() not in (
     "0", "false", "False", "no",
 )
 # Gold reverse only when effective score ≥ this (incl. reverse streak bonus).
 GOLD_REVERSE_MIN_SCORE = int(os.getenv("GOLD_REVERSE_MIN_SCORE", str(GOLD_SCORE_GUARANTEED)))
+# Asia / tight-SL score bonuses off by default (over-graded overnight BUY SL farm).
+GOLD_SCORE_ASIA_BONUS = os.getenv("GOLD_SCORE_ASIA_BONUS", "0").strip() not in (
+    "0", "false", "False", "no",
+)
+GOLD_SCORE_SL25_BONUS = os.getenv("GOLD_SCORE_SL25_BONUS", "0").strip() not in (
+    "0", "false", "False", "no",
+)
 # After TP1/TP2, park SL this many account-$ away from the TP (not told to channel).
 LOCK_USD_MARGIN = float(os.getenv("LOCK_USD_MARGIN", "3"))
 # Last-candle confirm gate. Stats showed candle-blocked SAFE setups were winners —
@@ -413,14 +423,14 @@ def gold_setup_score(
     is_reverse=False,
 ):
     """
-    Gold v3 score (fitted on journal + shadow, held on Dec 9–10 split).
+    Gold v3 score (tightened after Dec 11 bleed).
       agree ≥95% +1
       RR > 2.01 +1
       forecast 15–40 pips −1 (dead zone)
-      Asia 00–05 UTC +1
-      SL ≤ 25 pips +1
+      Asia 00–05 / SL≤25 bonuses OFF by default (GOLD_SCORE_ASIA_BONUS / SL25)
       early streak 3 +2 · streak 2 +1 · streak ≥5 −2
       reverse entry with streak ≥2 +1
+    Hard send gate GOLD_MIN_STREAK is applied in analyze(), not here.
     """
     score = 0
     parts = []
@@ -433,10 +443,10 @@ def gold_setup_score(
     if end_pips is not None and 15 < float(end_pips) < 40:
         score -= 1
         parts.append("endp15-40 -1")
-    if hour_utc is not None and 0 <= int(hour_utc) <= 5:
+    if GOLD_SCORE_ASIA_BONUS and hour_utc is not None and 0 <= int(hour_utc) <= 5:
         score += 1
         parts.append("asia00-05 +1")
-    if sl_pips is not None and float(sl_pips) <= 25:
+    if GOLD_SCORE_SL25_BONUS and sl_pips is not None and float(sl_pips) <= 25:
         score += 1
         parts.append("sl<=25 +1")
     st = int(streak or 0)
@@ -1664,7 +1674,13 @@ def analyze(last_close, pred, last_candle):
         if move <= 0 or rr < min_rr:
             grade = None
             skip_reason = "gold needs move + RR"
+        elif streak < GOLD_MIN_STREAK:
+            grade = None
+            skip_reason = (
+                f"gold needs streak {GOLD_MIN_STREAK}+ (have {streak})"
+            )
         elif score >= GOLD_SCORE_GUARANTEED:
+            # GUARANTEED also requires min streak (already gated above).
             grade = "SAFE" if GOLD_GUARANTEED_AS_SAFE else "GUARANTEED"
         elif score >= GOLD_SCORE_SAFE:
             grade = "SAFE"
@@ -2365,6 +2381,7 @@ def stats_text(state=None, all_time=False):
             _STATS_RULE,
             *grade_lines,
             f"🟡 RISKY — Score ≥ {GOLD_SCORE_RISKY} ({risky_note})",
+            f"🔒 Min streak {GOLD_MIN_STREAK}+ to send",
             f"🔁 Reverse only if score ≥ {GOLD_REVERSE_MIN_SCORE}",
             "⏭ SKIP — Below threshold",
             "",
@@ -2564,11 +2581,14 @@ def _grading_whatif_block(scans):
         v2 = gold_setup_score_v2(agree, st, end_pips)
         band = _grade_old_band(agree, st, move, rr, min_rr=2.0)
 
-        g_v3 = (
-            "GUARANTEED"
-            if v3 >= GOLD_SCORE_GUARANTEED
-            else ("SAFE" if v3 >= GOLD_SCORE_SAFE else None)
-        )
+        if st < GOLD_MIN_STREAK:
+            g_v3 = None
+        elif v3 >= GOLD_SCORE_GUARANTEED:
+            g_v3 = "GUARANTEED"
+        elif v3 >= GOLD_SCORE_SAFE:
+            g_v3 = "SAFE"
+        else:
+            g_v3 = None
         g_prev = "GUARANTEED" if v2 >= 4 else ("SAFE" if v2 >= 2 else None)
         g_flat = "SAFE" if v2 >= 1 else None  # brief SAFE≥1 push on old score
         rows.append(
@@ -2598,9 +2618,14 @@ def _grading_whatif_block(scans):
         return f"{mark} {label}: {n} sig · {wr:.0f}% · {_stats_money(usd)}"
 
     lines += [
-        _line("v3 NOW (SAFE≥1 / GUAR≥3)", "✅", "v3"),
+        _line(
+            f"v3 NOW (SAFE≥{GOLD_SCORE_SAFE} / GUAR≥{GOLD_SCORE_GUARANTEED}, "
+            f"streak≥{GOLD_MIN_STREAK})",
+            "✅",
+            "v3",
+        ),
         _line("Prev score (SAFE≥2 / GUAR≥4)", "📎", "prev"),
-        _line("Old score SAFE≥1 push", "📎", "flat"),
+        _line("Loose v3 (SAFE≥1, no streak gate)", "📎", "flat"),
         _line("Old band (core/soft only)", "📎", "band"),
         "",
         "Streak missing on most skips → treated as 0.",
