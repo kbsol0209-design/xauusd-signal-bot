@@ -236,8 +236,9 @@ DAILY_PIP_CATCHUP_STRONG_ONLY = os.getenv("DAILY_PIP_CATCHUP_STRONG_ONLY", "1").
 )
 # Strong SELL with SL ≤22 pips is the +184 path; wide SL strong GUAR bled — skip those in catch-up.
 GOLD_CATCHUP_MAX_SL_PIPS = float(os.getenv("GOLD_CATCHUP_MAX_SL_PIPS", "25"))
-# Catch-up: only early streak 3–4 (st5 tight GUAR SL'd in chop). 0 = no cap.
-GOLD_CATCHUP_MAX_STREAK = int(os.getenv("GOLD_CATCHUP_MAX_STREAK", "4"))
+# Catch-up streak ceiling. 5 = allow st5 (today's +57 TP2 was st5); 0 = no cap.
+# Rely on SL-streak pause for chop, not a hard st4 wall.
+GOLD_CATCHUP_MAX_STREAK = int(os.getenv("GOLD_CATCHUP_MAX_STREAK", "5"))
 # After this many consecutive SLs on same side+grade, pause that combo while behind.
 DAILY_PIP_CATCHUP_SL_STREAK_PAUSE = int(os.getenv("DAILY_PIP_CATCHUP_SL_STREAK_PAUSE", "2"))
 # Only count those SLs if the newest one is within this many minutes (avoids permanent lock).
