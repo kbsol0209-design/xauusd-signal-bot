@@ -757,27 +757,22 @@ def grade_heat_map(side=None):
 
 
 def _goal_keep_quality_ok(score=None, streak=None):
-    """Hot-side keep still needs streak or score strength (weak keeps SL'd)."""
-    try:
-        score = int(score) if score is not None else None
-    except (TypeError, ValueError):
-        score = None
+    """
+    Hot-side keep / catch-up promote requires streak≥MIN.
+    Score-only bypass (st2/sc3) just SL'd as false GUARANTEED — winners are streak 3+.
+    """
     try:
         streak = int(streak) if streak is not None else 0
     except (TypeError, ValueError):
         streak = 0
-    if streak >= GOLD_GOAL_KEEP_MIN_STREAK:
-        return True
-    if score is not None and score >= GOLD_GOAL_KEEP_MIN_SCORE:
-        return True
-    return False
+    return streak >= GOLD_GOAL_KEEP_MIN_STREAK
 
 
 def adapt_grade_choice(grade, score=None, side=None, streak=None):
     """
     If this side's grade is cold, switch to the other when score allows;
     otherwise skip. Heat is per-side so hot SELL SAFE survives BUY SAFE bleed.
-    Hot-side keep requires streak≥GOLD_GOAL_KEEP_MIN_STREAK or score≥MIN_SCORE.
+    Hot-side keep requires streak≥GOLD_GOAL_KEEP_MIN_STREAK.
     """
     if not grade or not ADAPTIVE_GRADE or not is_gold():
         return grade, None
@@ -832,8 +827,7 @@ def adapt_grade_choice(grade, score=None, side=None, streak=None):
                 )
             return None, (
                 f"{side_tag}{grade} cold · {side} hot but weak "
-                f"(need streak≥{GOLD_GOAL_KEEP_MIN_STREAK} or "
-                f"score≥{GOLD_GOAL_KEEP_MIN_SCORE}) — skip"
+                f"(need streak≥{GOLD_GOAL_KEEP_MIN_STREAK}) — skip"
             )
     return None, (
         f"{side_tag}{grade} cold ({heat[grade]['pips']:+.0f} pips/"
@@ -935,7 +929,7 @@ def daily_pip_goal_block(analysis):
             analysis["skip_reason"] = note or "adaptive side skip"
             return "; ".join(notes)
     streak = analysis.get("streak")
-    # Behind floor on a hot side: only GUARANTEED / strong setups (today's +151 path).
+    # Behind floor on a hot side: streak≥3 + tight SL only (st2/sc3 false-GUAR just SL'd).
     if (
         DAILY_PIP_CATCHUP_STRONG_ONLY
         and analysis.get("grade")
@@ -945,17 +939,15 @@ def daily_pip_goal_block(analysis):
         if behind:
             sheat = side_heat_map()
             if not (sheat.get(side) or {}).get("cold"):
-                strong = _goal_keep_quality_ok(
+                if not _goal_keep_quality_ok(
                     score=analysis.get("gold_score"),
                     streak=streak,
-                )
-                if analysis.get("grade") == "SAFE" and not strong:
+                ):
                     analysis["grade"] = None
                     analysis["skip_reason"] = (
                         f"behind goal ({pips_now:+.0f}/{DAILY_PIP_TARGET_MIN:.0f}) · "
-                        f"{side} hot — need GUAR/strong "
-                        f"(streak≥{GOLD_GOAL_KEEP_MIN_STREAK} or "
-                        f"score≥{GOLD_GOAL_KEEP_MIN_SCORE})"
+                        f"{side} hot — need streak≥{GOLD_GOAL_KEEP_MIN_STREAK} "
+                        f"(have {streak})"
                     )
                     notes.append(analysis["skip_reason"])
                     return "; ".join(notes)
