@@ -197,6 +197,19 @@ GOLD_SCORE_ASIA_BONUS = os.getenv("GOLD_SCORE_ASIA_BONUS", "0").strip() not in (
 GOLD_SCORE_SL25_BONUS = os.getenv("GOLD_SCORE_SL25_BONUS", "0").strip() not in (
     "0", "false", "False", "no",
 )
+# Daily pip goal (gold). Stop new entries at MAX; /stats tracks progress to MIN–MAX.
+DAILY_PIP_GOAL = os.getenv("DAILY_PIP_GOAL", "1").strip() not in (
+    "0", "false", "False", "no",
+)
+DAILY_PIP_TARGET_MIN = float(os.getenv("DAILY_PIP_TARGET_MIN", "300"))
+DAILY_PIP_TARGET_MAX = float(os.getenv("DAILY_PIP_TARGET_MAX", "500"))
+# If one grade is bleeding, skip it / switch to the other when score allows.
+ADAPTIVE_GRADE = os.getenv("ADAPTIVE_GRADE", "1").strip() not in (
+    "0", "false", "False", "no",
+)
+ADAPTIVE_GRADE_LOOKBACK = int(os.getenv("ADAPTIVE_GRADE_LOOKBACK", "6"))
+ADAPTIVE_GRADE_MIN_TRADES = int(os.getenv("ADAPTIVE_GRADE_MIN_TRADES", "3"))
+ADAPTIVE_GRADE_BLEED_PIPS = float(os.getenv("ADAPTIVE_GRADE_BLEED_PIPS", "-40"))
 # After TP1/TP2, park SL this many account-$ away from the TP (not told to channel).
 LOCK_USD_MARGIN = float(os.getenv("LOCK_USD_MARGIN", "3"))
 # Last-candle confirm gate. Stats showed candle-blocked SAFE setups were winners —
@@ -578,6 +591,146 @@ def apply_post_close_cooldown(state, outcome, result_usd):
         pd.Timestamp.now(tz="UTC") + pd.Timedelta(minutes=mins)
     ).isoformat()
     state["streak_cooldown"] = False
+
+
+def today_closed_pip_pnl():
+    """UTC-day closed trade pips for the active symbol book."""
+    sym_sql, sym_params = journal_symbol_clause()
+    day0 = pd.Timestamp.now(tz="UTC").normalize()
+    try:
+        df = JOURNAL.fetch_df(
+            f"SELECT result_pts, grade, outcome FROM trades "
+            f"WHERE {sym_sql} AND outcome IS NOT NULL AND outcome <> 'open' "
+            f"AND opened_at >= %s",
+            sym_params + (day0.to_pydatetime(),),
+        )
+    except Exception:
+        return 0.0, 0, {}
+    if df is None or df.empty:
+        return 0.0, 0, {}
+    pips = float(_stats_pips(df).sum()) if "result_pts" in df.columns else 0.0
+    by = {}
+    if "grade" in df.columns:
+        for g, part in df.groupby(df["grade"].fillna("?")):
+            by[str(g)] = float(_stats_pips(part).sum())
+    return pips, len(df), by
+
+
+def grade_heat_map():
+    """
+    Rolling closed-trade heat per SAFE/GUARANTEED.
+    cold=True when enough samples and pips ≤ ADAPTIVE_GRADE_BLEED_PIPS.
+    """
+    out = {
+        "SAFE": {"n": 0, "pips": 0.0, "cold": False},
+        "GUARANTEED": {"n": 0, "pips": 0.0, "cold": False},
+    }
+    if not ADAPTIVE_GRADE:
+        return out
+    sym_sql, sym_params = journal_symbol_clause()
+    try:
+        df = JOURNAL.fetch_df(
+            f"SELECT grade, result_pts, opened_at FROM trades "
+            f"WHERE {sym_sql} AND outcome IS NOT NULL AND outcome <> 'open' "
+            f"AND grade IN ('SAFE','GUARANTEED') "
+            f"ORDER BY opened_at DESC LIMIT %s",
+            sym_params + (max(ADAPTIVE_GRADE_LOOKBACK * 4, 24),),
+        )
+    except Exception:
+        return out
+    if df is None or df.empty:
+        return out
+    for grade in ("SAFE", "GUARANTEED"):
+        part = df[df["grade"] == grade].head(ADAPTIVE_GRADE_LOOKBACK)
+        if part.empty:
+            continue
+        pips = float(_stats_pips(part).sum())
+        n = len(part)
+        out[grade] = {
+            "n": n,
+            "pips": pips,
+            "cold": n >= ADAPTIVE_GRADE_MIN_TRADES and pips <= ADAPTIVE_GRADE_BLEED_PIPS,
+        }
+    return out
+
+
+def adapt_grade_choice(grade, score=None):
+    """
+    If the signal's grade is cold, switch to the other when score allows;
+    otherwise skip. Returns (grade_or_None, note).
+    """
+    if not grade or not ADAPTIVE_GRADE or not is_gold():
+        return grade, None
+    heat = grade_heat_map()
+    cold = {g for g, h in heat.items() if h.get("cold")}
+    if not cold or grade not in cold:
+        return grade, None
+    other = "SAFE" if grade == "GUARANTEED" else "GUARANTEED"
+    try:
+        score = int(score) if score is not None else None
+    except (TypeError, ValueError):
+        score = None
+    if other not in cold:
+        if grade == "GUARANTEED" and score is not None and score >= GOLD_SCORE_SAFE:
+            return "SAFE", (
+                f"GUARANTEED cold ({heat['GUARANTEED']['pips']:+.0f} pips/"
+                f"{heat['GUARANTEED']['n']}) → SAFE"
+            )
+        if (
+            grade == "SAFE"
+            and score is not None
+            and score >= GOLD_SCORE_GUARANTEED
+        ):
+            return "GUARANTEED", (
+                f"SAFE cold ({heat['SAFE']['pips']:+.0f} pips/"
+                f"{heat['SAFE']['n']}) → GUARANTEED"
+            )
+        return None, (
+            f"{grade} cold ({heat[grade]['pips']:+.0f} pips/{heat[grade]['n']}) — skip"
+        )
+    return None, (
+        f"both grades cold (SAFE {heat['SAFE']['pips']:+.0f}/"
+        f"GUAR {heat['GUARANTEED']['pips']:+.0f}) — skip"
+    )
+
+
+def daily_pip_goal_hit():
+    """True when today's closed pips already at/above the max target."""
+    if not DAILY_PIP_GOAL or not is_gold():
+        return False
+    pips, _, _ = today_closed_pip_pnl()
+    return pips >= DAILY_PIP_TARGET_MAX
+
+
+def daily_pip_goal_block(analysis):
+    """
+    Apply daily goal stop + adaptive grade to a gold analysis dict.
+    Mutates analysis grade/reason; returns note string or None.
+    """
+    if not analysis or not is_gold():
+        return None
+    notes = []
+    if DAILY_PIP_GOAL:
+        pips, n, _ = today_closed_pip_pnl()
+        if pips >= DAILY_PIP_TARGET_MAX and analysis.get("grade"):
+            analysis["grade"] = None
+            analysis["skip_reason"] = (
+                f"daily goal hit {pips:+.0f} pips "
+                f"(target {DAILY_PIP_TARGET_MIN:.0f}–{DAILY_PIP_TARGET_MAX:.0f})"
+            )
+            notes.append(analysis["skip_reason"])
+            return "; ".join(notes)
+    if ADAPTIVE_GRADE and analysis.get("grade"):
+        new_g, note = adapt_grade_choice(
+            analysis.get("grade"), analysis.get("gold_score")
+        )
+        if note:
+            notes.append(note)
+        if new_g != analysis.get("grade"):
+            analysis["grade"] = new_g
+            if new_g is None:
+                analysis["skip_reason"] = note or "adaptive grade skip"
+    return "; ".join(notes) if notes else None
 
 
 def cancel_active_trade(state, reason, outcome="CANCELLED", notify_channel=False, channel_reason=None):
@@ -2396,6 +2549,37 @@ def stats_text(state=None, all_time=False):
             "",
         ]
 
+    if is_gold() and DAILY_PIP_GOAL:
+        day_pips, day_n, by_g = today_closed_pip_pnl()
+        heat = grade_heat_map() if ADAPTIVE_GRADE else {}
+        lo, hi = DAILY_PIP_TARGET_MIN, DAILY_PIP_TARGET_MAX
+        if day_pips >= hi:
+            status = "HIT MAX — new entries paused"
+        elif day_pips >= lo:
+            status = "in target zone"
+        elif day_pips >= 0:
+            status = f"need {lo - day_pips:.0f} more to min"
+        else:
+            status = f"down · need {lo - day_pips:.0f} to min"
+        lines += [
+            "🎯 DAILY PIP GOAL",
+            _STATS_RULE,
+            f"Target: {lo:.0f}–{hi:.0f} pips / day",
+            f"Today: {day_pips:+.0f} pips · {day_n} trades · {status}",
+        ]
+        if by_g:
+            bits = " · ".join(f"{g} {v:+.0f}" for g, v in sorted(by_g.items()))
+            lines.append(f"By grade today: {bits}")
+        if ADAPTIVE_GRADE and heat:
+            for g in ("GUARANTEED", "SAFE"):
+                h = heat.get(g) or {}
+                tag = "COLD — skip/switch" if h.get("cold") else "ok"
+                lines.append(
+                    f"{g}: last {h.get('n', 0)} → {h.get('pips', 0):+.0f} pips ({tag})"
+                )
+            lines.append("If one grade bleeds, bot switches to the other.")
+        lines.append("")
+
     if state and state.get("active"):
         lines.append(open_signal_stats_block(state.get("active")).rstrip())
         lines.append("")
@@ -3685,7 +3869,22 @@ def step(state):
     if not news_block and state.get("news_block_notified"):
         state["news_block_notified"] = False
         save_state(state)
-    allow_entry = not cooling and not news_block
+    goal_hit = daily_pip_goal_hit()
+    if goal_hit and not state.get("daily_goal_notified"):
+        pips, n, _ = today_closed_pip_pnl()
+        send(
+            f"🎯 Daily pip goal hit\n"
+            f"{pips:+.0f} pips today ({n} trades)\n"
+            f"Target {DAILY_PIP_TARGET_MIN:.0f}–{DAILY_PIP_TARGET_MAX:.0f}\n"
+            f"No new entries until tomorrow UTC."
+        )
+        state["daily_goal_notified"] = True
+        save_state(state)
+    if not goal_hit and state.get("daily_goal_notified"):
+        # New UTC day (or goal no longer hit after /clearstats edge cases).
+        state["daily_goal_notified"] = False
+        save_state(state)
+    allow_entry = not cooling and not news_block and not goal_hit
     scan(state, allow_entry=allow_entry, allow_reverse=False)
 
 
@@ -3829,7 +4028,13 @@ def scan(state, allow_entry, allow_reverse=False):
         return
     state["last_candle"] = str(candle_time)
     a = analyze(last_close, pred, last_candle)
+    adapt_note = daily_pip_goal_block(a) if a else None
     reason = a["reason"] if a else "Kronos forecast is flat"
+    if adapt_note:
+        if a.get("grade"):
+            reason += f" | {adapt_note}"
+        else:
+            reason += f" | SKIP: {a.get('skip_reason') or adapt_note}"
     active = state.get("active")
     reverse = bool(
         a and a.get("grade") and active and allow_reverse and should_reverse(active, a)
