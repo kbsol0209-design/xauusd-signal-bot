@@ -816,22 +816,26 @@ def daily_pip_goal_block(analysis):
     """
     Apply daily goal stop + adaptive grade/side to a gold analysis dict.
     Mutates analysis grade/reason; returns note string or None.
+    When behind the daily pip floor, never starve a hot side over a cold grade label.
     """
     if not analysis or not is_gold():
         return None
     notes = []
+    original_grade = analysis.get("grade")
+    side = analysis.get("side")
+    day_pips = None
     if DAILY_PIP_GOAL:
-        pips, n, _ = today_closed_pip_pnl()
-        if pips >= DAILY_PIP_TARGET_MAX and analysis.get("grade"):
+        day_pips, n, _ = today_closed_pip_pnl()
+        if day_pips >= DAILY_PIP_TARGET_MAX and analysis.get("grade"):
             analysis["grade"] = None
             analysis["skip_reason"] = (
-                f"daily goal hit {pips:+.0f} pips "
+                f"daily goal hit {day_pips:+.0f} pips "
                 f"(target {DAILY_PIP_TARGET_MIN:.0f}–{DAILY_PIP_TARGET_MAX:.0f})"
             )
             notes.append(analysis["skip_reason"])
             return "; ".join(notes)
     if ADAPTIVE_SIDE and analysis.get("grade"):
-        ok, note = adapt_side_choice(analysis.get("side"))
+        ok, note = adapt_side_choice(side)
         if note:
             notes.append(note)
         if not ok:
@@ -842,7 +846,7 @@ def daily_pip_goal_block(analysis):
         new_g, note = adapt_grade_choice(
             analysis.get("grade"),
             analysis.get("gold_score"),
-            side=analysis.get("side"),
+            side=side,
         )
         if note:
             notes.append(note)
@@ -850,6 +854,24 @@ def daily_pip_goal_block(analysis):
             analysis["grade"] = new_g
             if new_g is None:
                 analysis["skip_reason"] = note or "adaptive grade skip"
+    # Behind min target: if grade adapt nulled a setup on a HOT side, put it back.
+    if (
+        DAILY_PIP_GOAL
+        and original_grade
+        and analysis.get("grade") is None
+        and side in ("BUY", "SELL")
+    ):
+        if day_pips is None:
+            day_pips, _, _ = today_closed_pip_pnl()
+        if day_pips < DAILY_PIP_TARGET_MIN:
+            sheat = side_heat_map()
+            if not (sheat.get(side) or {}).get("cold"):
+                analysis["grade"] = original_grade
+                analysis["skip_reason"] = None
+                notes.append(
+                    f"behind goal ({day_pips:+.0f}/{DAILY_PIP_TARGET_MIN:.0f}) · "
+                    f"{side} hot — keep {original_grade}"
+                )
     return "; ".join(notes) if notes else None
 
 
