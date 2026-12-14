@@ -477,7 +477,7 @@ def gold_setup_score(
       forecast 15–40 pips −1 (dead zone)
       Asia 00–05 / SL≤25 bonuses OFF by default (GOLD_SCORE_ASIA_BONUS / SL25)
       catch-up (behind daily floor): SL≤25 +1 so tight setups reach GUARANTEED
-      early streak 3 +2 · streak 2 +1 · streak ≥5 −2
+      early streak 3–4 +2 · streak 2 +1 · streak ≥5 −2
       reverse entry with streak ≥2 +1
     Hard send gate GOLD_MIN_STREAK is applied in analyze(), not here.
     """
@@ -506,9 +506,10 @@ def gold_setup_score(
         score += 1
         parts.append("sl<=25 +1")
     st = int(streak or 0)
-    if st == 3:
+    if st in (3, 4):
+        # Streak 4 was a silent 0 — under-scored strong early pushes vs streak 3.
         score += 2
-        parts.append("streak3 +2")
+        parts.append(f"streak{st} +2")
     elif st == 2:
         score += 1
         parts.append("streak2 +1")
