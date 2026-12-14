@@ -647,10 +647,11 @@ def today_closed_pip_pnl():
     return pips, len(df), by
 
 
-def grade_heat_map():
+def grade_heat_map(side=None):
     """
     Rolling closed-trade heat per SAFE/GUARANTEED.
-    cold=True when enough samples and pips ≤ ADAPTIVE_GRADE_BLEED_PIPS.
+    If side is BUY/SELL, only that side's trades count — so BUY SAFE bleed
+    does not block SELL SAFE (needed for the 300–500 pip daily goal).
     """
     out = {
         "SAFE": {"n": 0, "pips": 0.0, "cold": False},
@@ -659,14 +660,24 @@ def grade_heat_map():
     if not ADAPTIVE_GRADE:
         return out
     sym_sql, sym_params = journal_symbol_clause()
+    side = (side or "").upper() or None
     try:
-        df = JOURNAL.fetch_df(
-            f"SELECT grade, result_pts, opened_at FROM trades "
-            f"WHERE {sym_sql} AND outcome IS NOT NULL AND outcome <> 'open' "
-            f"AND grade IN ('SAFE','GUARANTEED') "
-            f"ORDER BY opened_at DESC LIMIT %s",
-            sym_params + (max(ADAPTIVE_GRADE_LOOKBACK * 4, 24),),
-        )
+        if side in ("BUY", "SELL"):
+            df = JOURNAL.fetch_df(
+                f"SELECT grade, side, result_pts, opened_at FROM trades "
+                f"WHERE {sym_sql} AND outcome IS NOT NULL AND outcome <> 'open' "
+                f"AND grade IN ('SAFE','GUARANTEED') AND side=%s "
+                f"ORDER BY opened_at DESC LIMIT %s",
+                sym_params + (side, max(ADAPTIVE_GRADE_LOOKBACK * 4, 24)),
+            )
+        else:
+            df = JOURNAL.fetch_df(
+                f"SELECT grade, result_pts, opened_at FROM trades "
+                f"WHERE {sym_sql} AND outcome IS NOT NULL AND outcome <> 'open' "
+                f"AND grade IN ('SAFE','GUARANTEED') "
+                f"ORDER BY opened_at DESC LIMIT %s",
+                sym_params + (max(ADAPTIVE_GRADE_LOOKBACK * 4, 24),),
+            )
     except Exception:
         return out
     if df is None or df.empty:
@@ -685,14 +696,14 @@ def grade_heat_map():
     return out
 
 
-def adapt_grade_choice(grade, score=None):
+def adapt_grade_choice(grade, score=None, side=None):
     """
-    If the signal's grade is cold, switch to the other when score allows;
-    otherwise skip. Returns (grade_or_None, note).
+    If this side's grade is cold, switch to the other when score allows;
+    otherwise skip. Heat is per-side so hot SELL SAFE survives BUY SAFE bleed.
     """
     if not grade or not ADAPTIVE_GRADE or not is_gold():
         return grade, None
-    heat = grade_heat_map()
+    heat = grade_heat_map(side=side)
     cold = {g for g, h in heat.items() if h.get("cold")}
     if not cold or grade not in cold:
         return grade, None
@@ -701,10 +712,11 @@ def adapt_grade_choice(grade, score=None):
         score = int(score) if score is not None else None
     except (TypeError, ValueError):
         score = None
+    side_tag = f"{side} " if side else ""
     if other not in cold:
         if grade == "GUARANTEED" and score is not None and score >= GOLD_SCORE_SAFE:
             return "SAFE", (
-                f"GUARANTEED cold ({heat['GUARANTEED']['pips']:+.0f} pips/"
+                f"{side_tag}GUARANTEED cold ({heat['GUARANTEED']['pips']:+.0f} pips/"
                 f"{heat['GUARANTEED']['n']}) → SAFE"
             )
         if (
@@ -713,14 +725,15 @@ def adapt_grade_choice(grade, score=None):
             and score >= GOLD_SCORE_GUARANTEED
         ):
             return "GUARANTEED", (
-                f"SAFE cold ({heat['SAFE']['pips']:+.0f} pips/"
+                f"{side_tag}SAFE cold ({heat['SAFE']['pips']:+.0f} pips/"
                 f"{heat['SAFE']['n']}) → GUARANTEED"
             )
         return None, (
-            f"{grade} cold ({heat[grade]['pips']:+.0f} pips/{heat[grade]['n']}) — skip"
+            f"{side_tag}{grade} cold ({heat[grade]['pips']:+.0f} pips/"
+            f"{heat[grade]['n']}) — skip"
         )
     return None, (
-        f"both grades cold (SAFE {heat['SAFE']['pips']:+.0f}/"
+        f"{side_tag}both grades cold (SAFE {heat['SAFE']['pips']:+.0f}/"
         f"GUAR {heat['GUARANTEED']['pips']:+.0f}) — skip"
     )
 
@@ -816,7 +829,9 @@ def daily_pip_goal_block(analysis):
             return "; ".join(notes)
     if ADAPTIVE_GRADE and analysis.get("grade"):
         new_g, note = adapt_grade_choice(
-            analysis.get("grade"), analysis.get("gold_score")
+            analysis.get("grade"),
+            analysis.get("gold_score"),
+            side=analysis.get("side"),
         )
         if note:
             notes.append(note)
@@ -2654,7 +2669,6 @@ def stats_text(state=None, all_time=False):
 
     if is_gold() and DAILY_PIP_GOAL:
         day_pips, day_n, by_g = today_closed_pip_pnl()
-        heat = grade_heat_map() if ADAPTIVE_GRADE else {}
         lo, hi = DAILY_PIP_TARGET_MIN, DAILY_PIP_TARGET_MAX
         if day_pips >= hi:
             status = "HIT MAX — new entries paused"
@@ -2673,14 +2687,19 @@ def stats_text(state=None, all_time=False):
         if by_g:
             bits = " · ".join(f"{g} {v:+.0f}" for g, v in sorted(by_g.items()))
             lines.append(f"By grade today: {bits}")
-        if ADAPTIVE_GRADE and heat:
-            for g in ("GUARANTEED", "SAFE"):
-                h = heat.get(g) or {}
-                tag = "COLD — skip/switch" if h.get("cold") else "ok"
-                lines.append(
-                    f"{g}: last {h.get('n', 0)} → {h.get('pips', 0):+.0f} pips ({tag})"
-                )
-            lines.append("If one grade bleeds, bot switches to the other.")
+        if ADAPTIVE_GRADE:
+            lines.append("Grade heat by side (BUY SAFE bleed ≠ SELL SAFE):")
+            for side in ("BUY", "SELL"):
+                heat_s = grade_heat_map(side=side)
+                bits = []
+                for g in ("GUARANTEED", "SAFE"):
+                    h = heat_s.get(g) or {}
+                    if not h.get("n"):
+                        continue
+                    tag = "COLD" if h.get("cold") else "ok"
+                    bits.append(f"{g} {h.get('pips', 0):+.0f}/{h.get('n', 0)} {tag}")
+                lines.append(f"{side}: " + (" · ".join(bits) if bits else "no samples"))
+            lines.append("If one grade bleeds on that side, switch/skip it.")
         if ADAPTIVE_SIDE:
             sheat = side_heat_map()
             for side in ("BUY", "SELL"):
