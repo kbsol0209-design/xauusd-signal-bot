@@ -257,6 +257,8 @@ HEARTBEAT_MINUTES = float(os.getenv("HEARTBEAT_MINUTES", "0"))  # 0 = no "still 
 COOLDOWN_MINUTES = float(os.getenv("COOLDOWN_MINUTES", "15"))
 # When behind the daily pip min, use a shorter SL cooldown so we can still hunt.
 DAILY_PIP_CATCHUP_COOLDOWN = float(os.getenv("DAILY_PIP_CATCHUP_COOLDOWN", "5"))
+# Behind floor after a win: shorter cool so we don't miss the next tight SELL in a run.
+DAILY_PIP_CATCHUP_WIN_COOLDOWN = float(os.getenv("DAILY_PIP_CATCHUP_WIN_COOLDOWN", "2"))
 # Consecutive realized $ losses → pause, then prefer a safer next entry.
 LOSS_PAUSE_USD = float(os.getenv("LOSS_PAUSE_USD", "7"))
 LOSS_PAUSE_MINUTES = float(os.getenv("LOSS_PAUSE_MINUTES", "30"))
@@ -643,8 +645,19 @@ def apply_post_close_cooldown(state, outcome, result_usd):
     """Normal SL cooldown, or $ loss pause if losses piled up."""
     if note_trade_result_for_loss_usd(state, result_usd, outcome):
         return
+    behind = False
+    if DAILY_PIP_GOAL and is_gold() and DAILY_PIP_CATCHUP_WIN_COOLDOWN > 0:
+        try:
+            behind, _ = behind_daily_pip_floor()
+        except Exception:
+            behind = False
     if outcome in ("TP2", "TP3", "TP2_LOCK", "TP1_LOCK"):
         mins = 5
+        if behind:
+            mins = min(mins, DAILY_PIP_CATCHUP_WIN_COOLDOWN)
+    elif outcome == "BE":
+        # Scratch while hunting TP2 — don't sit out a full SL cool.
+        mins = DAILY_PIP_CATCHUP_WIN_COOLDOWN if behind else min(5.0, COOLDOWN_MINUTES)
     else:
         mins = effective_sl_cooldown_minutes()
     state["cooldown_until"] = (
