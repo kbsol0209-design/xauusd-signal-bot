@@ -230,6 +230,8 @@ DAILY_PIP_CATCHUP_TP3_R = float(os.getenv("DAILY_PIP_CATCHUP_TP3_R", "3.5"))
 DAILY_PIP_CATCHUP_STRONG_ONLY = os.getenv("DAILY_PIP_CATCHUP_STRONG_ONLY", "1").strip() not in (
     "0", "false", "False", "no",
 )
+# Strong SELL with SL ≤22 pips is the +184 path; wide SL strong GUAR bled — skip those in catch-up.
+GOLD_CATCHUP_MAX_SL_PIPS = float(os.getenv("GOLD_CATCHUP_MAX_SL_PIPS", "25"))
 # After TP1/TP2, park SL this many account-$ away from the TP (not told to channel).
 LOCK_USD_MARGIN = float(os.getenv("LOCK_USD_MARGIN", "3"))
 # Last-candle confirm gate. Stats showed candle-blocked SAFE setups were winners —
@@ -900,6 +902,18 @@ def daily_pip_goal_block(analysis):
                     )
                     notes.append(analysis["skip_reason"])
                     return "; ".join(notes)
+                sl_pts = analysis.get("sl_points")
+                if sl_pts is not None and GOLD_CATCHUP_MAX_SL_PIPS > 0:
+                    sl_pips = points_to_pips(float(sl_pts))
+                    if sl_pips > GOLD_CATCHUP_MAX_SL_PIPS:
+                        analysis["grade"] = None
+                        analysis["skip_reason"] = (
+                            f"behind goal ({pips_now:+.0f}/{DAILY_PIP_TARGET_MIN:.0f}) · "
+                            f"{side} hot but SL {sl_pips:.0f}p > "
+                            f"{GOLD_CATCHUP_MAX_SL_PIPS:.0f}p max — skip"
+                        )
+                        notes.append(analysis["skip_reason"])
+                        return "; ".join(notes)
     if ADAPTIVE_GRADE and analysis.get("grade"):
         new_g, note = adapt_grade_choice(
             analysis.get("grade"),
