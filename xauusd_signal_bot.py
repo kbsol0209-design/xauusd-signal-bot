@@ -232,6 +232,11 @@ DAILY_PIP_CATCHUP_STRONG_ONLY = os.getenv("DAILY_PIP_CATCHUP_STRONG_ONLY", "1").
 )
 # Strong SELL with SL ≤22 pips is the +184 path; wide SL strong GUAR bled — skip those in catch-up.
 GOLD_CATCHUP_MAX_SL_PIPS = float(os.getenv("GOLD_CATCHUP_MAX_SL_PIPS", "25"))
+# Catch-up runners: after TP1, park SL at entry (BE) instead of TP1 so price can reach TP2.
+# Today's SELL TP1_LOCK left ~50 pips on the table vs TP2.
+DAILY_PIP_CATCHUP_HOLD_TP2 = os.getenv("DAILY_PIP_CATCHUP_HOLD_TP2", "1").strip() not in (
+    "0", "false", "False", "no",
+)
 # After TP1/TP2, park SL this many account-$ away from the TP (not told to channel).
 LOCK_USD_MARGIN = float(os.getenv("LOCK_USD_MARGIN", "3"))
 # Last-candle confirm gate. Stats showed candle-blocked SAFE setups were winners —
@@ -2219,8 +2224,13 @@ def _apply_bar(t, hi, lo, ct, events, lock_time):
         t["tp1_hit"] = True
         events.append("TP1")
         if MOVE_SL_TO_TP1_AFTER_TP1 and not t.get("sl_locked"):
-            # Internal trail only — never tell users to move SL.
-            t["sl"] = lock_sl_price(t, t["tp1"])
+            # Catch-up: BE lock after TP1 so runners can still reach TP2.
+            if t.get("catchup_hold_tp2"):
+                t["sl"] = float(t["entry"])
+                t["catchup_be"] = True
+            else:
+                # Internal trail only — never tell users to move SL.
+                t["sl"] = lock_sl_price(t, t["tp1"])
             t["sl_locked"] = True
             t["lock_time"] = ct.isoformat()
             lock_time = ct
@@ -2232,6 +2242,7 @@ def _apply_bar(t, hi, lo, ct, events, lock_time):
         if MOVE_SL_TO_TP1_AFTER_TP1:
             t["sl"] = lock_sl_price(t, t["tp2"])
             t["sl_locked"] = True
+            t["catchup_be"] = False
             t["lock_time"] = ct.isoformat()
             lock_time = ct
             sl_hit = False
@@ -2252,13 +2263,23 @@ def _apply_bar(t, hi, lo, ct, events, lock_time):
                 exit_time=ct.isoformat(),
             )
         elif t.get("tp1_hit"):
-            events.append("TP1_LOCK")
-            t.update(
-                status="closed",
-                exit_reason="TP1_LOCK",
-                exit=float(t["tp1"]),
-                exit_time=ct.isoformat(),
-            )
+            if t.get("catchup_be"):
+                # Gave back to BE while hunting TP2 — scratch, not a phantom TP1 win.
+                events.append("BE")
+                t.update(
+                    status="closed",
+                    exit_reason="BE",
+                    exit=float(t["entry"]),
+                    exit_time=ct.isoformat(),
+                )
+            else:
+                events.append("TP1_LOCK")
+                t.update(
+                    status="closed",
+                    exit_reason="TP1_LOCK",
+                    exit=float(t["tp1"]),
+                    exit_time=ct.isoformat(),
+                )
         else:
             events.append("SL")
             t.update(
@@ -2302,12 +2323,14 @@ def advance_on_tick(t, bid, ask):
 
 
 def outcome_of(t):
-    """TP3, TP2_LOCK, TP1_LOCK, or SL."""
+    """TP3, TP2_LOCK, TP1_LOCK, BE, or SL."""
     reason = t.get("exit_reason")
-    if reason in ("TP3", "TP2", "TP2_LOCK", "TP1_LOCK", "SL"):
+    if reason in ("TP3", "TP2", "TP2_LOCK", "TP1_LOCK", "BE", "SL"):
         return reason
     if t.get("tp2_hit") and t.get("sl_locked"):
         return "TP2_LOCK"
+    if t.get("catchup_be") and t.get("tp1_hit"):
+        return "BE"
     return "TP1_LOCK" if t.get("sl_locked") else "SL"
 
 
@@ -2323,6 +2346,8 @@ def event_report_price(sig, event):
         return float(sig["tp1"])
     if event == "TP2_LOCK":
         return float(sig["tp2"])
+    if event == "BE":
+        return float(sig.get("exit", sig["entry"]))
     if event == "SL":
         return float(sig.get("exit", sig["sl"]))
     return float(sig.get("exit", sig["sl"]))
@@ -3629,6 +3654,13 @@ def owner_event_message(sig, event, price):
             f"We won {money(gained)}\n"
             f"Signal done"
         )
+    if event == "BE":
+        return (
+            f"➖ BREAKEVEN — CLOSED\n"
+            f"{head}\n"
+            f"{pips:+.0f} pips (held for TP2, pulled back)\n"
+            f"Scratch · catch-up runner"
+        )
     if event == "TP2":
         return (
             f"✅ TP2 HIT\n"
@@ -4009,7 +4041,7 @@ def step(state):
                             )
                             if not mod.get("ok") and not mod.get("skipped"):
                                 send(f"Auto SL update failed: {mod.get('error')}")
-                        if event in ("SL", "TP3", "TP1_LOCK", "TP2_LOCK"):
+                        if event in ("SL", "TP3", "TP1_LOCK", "TP2_LOCK", "BE"):
                             # Broker may already have closed; close if still open.
                             autotrade.close_position(
                                 mt5,
@@ -4155,6 +4187,7 @@ def build_and_send_signal(state, a, reason, scan_id, preface=None):
         lot=lot,
         symbol=SYMBOL,
     )
+    catchup_hold_tp2 = False
     if is_gold():
         tp_src = max(
             abs(float(a.get("move") or 0)),
@@ -4176,8 +4209,10 @@ def build_and_send_signal(state, a, reason, scan_id, preface=None):
             ):
                 tp2_r = DAILY_PIP_CATCHUP_TP2_R
                 tp3_r = DAILY_PIP_CATCHUP_TP3_R
+                catchup_hold_tp2 = DAILY_PIP_CATCHUP_HOLD_TP2
+                hold = " · hold→TP2 (BE after TP1)" if catchup_hold_tp2 else ""
                 catchup_note = (
-                    f"catch-up TP R×{tp2_r:.1f}/×{tp3_r:.1f} "
+                    f"catch-up TP R×{tp2_r:.1f}/×{tp3_r:.1f}{hold} "
                     f"(behind {pips_now:+.0f}/{DAILY_PIP_TARGET_MIN:.0f})"
                 )
         tp1, tp2, tp3 = gold_tp_points(
@@ -4223,6 +4258,8 @@ def build_and_send_signal(state, a, reason, scan_id, preface=None):
         "tp1_hit": False,
         "tp2_hit": False,
         "sl_locked": False,
+        "catchup_hold_tp2": bool(catchup_hold_tp2),
+        "catchup_be": False,
         "reason": reason,
         "symbol": SYMBOL,
         "grade": grade,
