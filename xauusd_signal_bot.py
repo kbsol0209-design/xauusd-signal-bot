@@ -200,6 +200,10 @@ GOLD_SCORE_ASIA_BONUS = os.getenv("GOLD_SCORE_ASIA_BONUS", "0").strip() not in (
 GOLD_SCORE_SL25_BONUS = os.getenv("GOLD_SCORE_SL25_BONUS", "0").strip() not in (
     "0", "false", "False", "no",
 )
+# Behind pip floor: always reward SL≤25 (+1) — tight-SL SELL is today's +185 edge.
+DAILY_PIP_CATCHUP_SL25_BONUS = os.getenv("DAILY_PIP_CATCHUP_SL25_BONUS", "1").strip() not in (
+    "0", "false", "False", "no",
+)
 # Daily pip goal (gold). Stop new entries at MAX; /stats tracks progress to MIN–MAX.
 DAILY_PIP_GOAL = os.getenv("DAILY_PIP_GOAL", "1").strip() not in (
     "0", "false", "False", "no",
@@ -470,6 +474,7 @@ def gold_setup_score(
       RR > 2.01 +1
       forecast 15–40 pips −1 (dead zone)
       Asia 00–05 / SL≤25 bonuses OFF by default (GOLD_SCORE_ASIA_BONUS / SL25)
+      catch-up (behind daily floor): SL≤25 +1 so tight setups reach GUARANTEED
       early streak 3 +2 · streak 2 +1 · streak ≥5 −2
       reverse entry with streak ≥2 +1
     Hard send gate GOLD_MIN_STREAK is applied in analyze(), not here.
@@ -488,7 +493,14 @@ def gold_setup_score(
     if GOLD_SCORE_ASIA_BONUS and hour_utc is not None and 0 <= int(hour_utc) <= 5:
         score += 1
         parts.append("asia00-05 +1")
-    if GOLD_SCORE_SL25_BONUS and sl_pips is not None and float(sl_pips) <= 25:
+    sl25_on = GOLD_SCORE_SL25_BONUS
+    if not sl25_on and DAILY_PIP_CATCHUP_SL25_BONUS:
+        try:
+            behind, _ = behind_daily_pip_floor()
+            sl25_on = behind
+        except Exception:
+            sl25_on = False
+    if sl25_on and sl_pips is not None and float(sl_pips) <= 25:
         score += 1
         parts.append("sl<=25 +1")
     st = int(streak or 0)
