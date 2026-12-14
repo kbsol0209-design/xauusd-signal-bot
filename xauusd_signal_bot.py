@@ -514,8 +514,25 @@ def gold_setup_score(
         score += 1
         parts.append("streak2 +1")
     elif st >= 5:
-        score -= 2
-        parts.append(f"streak{st} -2")
+        # Exhaustion penalty — but behind floor + tight SL is our edge; don't nuke those.
+        waive = False
+        if (
+            DAILY_PIP_CATCHUP_SL25_BONUS
+            and sl_pips is not None
+            and float(sl_pips) <= 25
+        ):
+            try:
+                behind, _ = behind_daily_pip_floor()
+                waive = behind
+            except Exception:
+                waive = False
+        if waive:
+            # Same credit as streak 3–4 so tight catch-up hits GUARANTEED, not mid SAFE.
+            score += 2
+            parts.append(f"streak{st} +2 (catch-up tight, no exhaust)")
+        else:
+            score -= 2
+            parts.append(f"streak{st} -2")
     if is_reverse and st >= 2:
         score += 1
         parts.append("reverse+streak +1")
