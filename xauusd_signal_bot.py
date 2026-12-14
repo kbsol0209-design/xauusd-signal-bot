@@ -223,6 +223,13 @@ ADAPTIVE_SIDE_BLEED_PIPS = float(os.getenv("ADAPTIVE_SIDE_BLEED_PIPS", "-80"))
 # Hot-side "keep for goal" still needs quality — weak streak2/score2 SELL just SL'd fast.
 GOLD_GOAL_KEEP_MIN_STREAK = int(os.getenv("GOLD_GOAL_KEEP_MIN_STREAK", "3"))
 GOLD_GOAL_KEEP_MIN_SCORE = int(os.getenv("GOLD_GOAL_KEEP_MIN_SCORE", "3"))
+# Behind daily pip floor on a hot side: stretch TP2/TP3 so winners bank more toward 300–500.
+DAILY_PIP_CATCHUP_TP2_R = float(os.getenv("DAILY_PIP_CATCHUP_TP2_R", "2.5"))
+DAILY_PIP_CATCHUP_TP3_R = float(os.getenv("DAILY_PIP_CATCHUP_TP3_R", "3.5"))
+# Behind floor: on hot side only allow GUARANTEED or strong (streak/score) SAFE.
+DAILY_PIP_CATCHUP_STRONG_ONLY = os.getenv("DAILY_PIP_CATCHUP_STRONG_ONLY", "1").strip() not in (
+    "0", "false", "False", "no",
+)
 # After TP1/TP2, park SL this many account-$ away from the TP (not told to channel).
 LOCK_USD_MARGIN = float(os.getenv("LOCK_USD_MARGIN", "3"))
 # Last-candle confirm gate. Stats showed candle-blocked SAFE setups were winners —
@@ -869,6 +876,30 @@ def daily_pip_goal_block(analysis):
             analysis["skip_reason"] = note or "adaptive side skip"
             return "; ".join(notes)
     streak = analysis.get("streak")
+    # Behind floor on a hot side: only GUARANTEED / strong setups (today's +151 path).
+    if (
+        DAILY_PIP_CATCHUP_STRONG_ONLY
+        and analysis.get("grade")
+        and side in ("BUY", "SELL")
+    ):
+        behind, pips_now = behind_daily_pip_floor()
+        if behind:
+            sheat = side_heat_map()
+            if not (sheat.get(side) or {}).get("cold"):
+                strong = _goal_keep_quality_ok(
+                    score=analysis.get("gold_score"),
+                    streak=streak,
+                )
+                if analysis.get("grade") == "SAFE" and not strong:
+                    analysis["grade"] = None
+                    analysis["skip_reason"] = (
+                        f"behind goal ({pips_now:+.0f}/{DAILY_PIP_TARGET_MIN:.0f}) · "
+                        f"{side} hot — need GUAR/strong "
+                        f"(streak≥{GOLD_GOAL_KEEP_MIN_STREAK} or "
+                        f"score≥{GOLD_GOAL_KEEP_MIN_SCORE})"
+                    )
+                    notes.append(analysis["skip_reason"])
+                    return "; ".join(notes)
     if ADAPTIVE_GRADE and analysis.get("grade"):
         new_g, note = adapt_grade_choice(
             analysis.get("grade"),
@@ -1673,16 +1704,28 @@ def sl_points_for(entry, adverse_pts=0.0, lot=None, symbol=None):
     return int(max(1, min(sl, cap)))
 
 
-def gold_tp_points(sl_pts, tp_source):
+def gold_tp_points(sl_pts, tp_source, tp2_r=None, tp3_r=None):
     """TPs as R-multiples of SL, stretched if Kronos target is farther."""
     sl_pts = float(sl_pts)
     src = float(max(tp_source, sl_pts))
+    r2 = float(tp2_r if tp2_r is not None else GOLD_TP2_R)
+    r3 = float(tp3_r if tp3_r is not None else GOLD_TP3_R)
     tp1 = max(sl_pts * GOLD_TP1_R, min(src * 0.55, sl_pts * 1.5))
-    tp2 = max(sl_pts * GOLD_TP2_R, src)
-    tp3 = max(sl_pts * GOLD_TP3_R, src * 1.5, tp2 + tp1 * 0.5)
+    tp2 = max(sl_pts * r2, src)
+    tp3 = max(sl_pts * r3, src * 1.5, tp2 + tp1 * 0.5)
     if tp1 > tp2:
         tp1 = tp2
     return float(tp1), float(tp2), float(tp3)
+
+
+def behind_daily_pip_floor():
+    if not DAILY_PIP_GOAL or not is_gold():
+        return False, 0.0
+    try:
+        pips, _, _ = today_closed_pip_pnl()
+    except Exception:
+        return False, 0.0
+    return pips < DAILY_PIP_TARGET_MIN, pips
 
 
 def early_streak(closes, last_close, side):
@@ -4105,8 +4148,30 @@ def build_and_send_signal(state, a, reason, scan_id, preface=None):
             float(level_pts.get("tp2_points") or 0),
             float(level_pts["sl_points"]),
         )
-        tp1, tp2, tp3 = gold_tp_points(level_pts["sl_points"], tp_src)
+        tp2_r = tp3_r = None
+        catchup_note = None
+        behind, pips_now = behind_daily_pip_floor()
+        if behind and side in ("BUY", "SELL"):
+            sheat = side_heat_map()
+            strong = _goal_keep_quality_ok(
+                score=a.get("gold_score"), streak=a.get("streak")
+            )
+            if (
+                not (sheat.get(side) or {}).get("cold")
+                and (grade == "GUARANTEED" or strong)
+            ):
+                tp2_r = DAILY_PIP_CATCHUP_TP2_R
+                tp3_r = DAILY_PIP_CATCHUP_TP3_R
+                catchup_note = (
+                    f"catch-up TP R×{tp2_r:.1f}/×{tp3_r:.1f} "
+                    f"(behind {pips_now:+.0f}/{DAILY_PIP_TARGET_MIN:.0f})"
+                )
+        tp1, tp2, tp3 = gold_tp_points(
+            level_pts["sl_points"], tp_src, tp2_r=tp2_r, tp3_r=tp3_r
+        )
         level_pts["tp1_points"], level_pts["tp2_points"], level_pts["tp3_points"] = tp1, tp2, tp3
+        if catchup_note:
+            reason = f"{reason} | {catchup_note}"
     else:
         if level_pts["tp2_points"] < level_pts["sl_points"]:
             level_pts["tp2_points"] = level_pts["sl_points"]
