@@ -728,13 +728,24 @@ def adapt_grade_choice(grade, score=None, side=None):
                 f"{side_tag}SAFE cold ({heat['SAFE']['pips']:+.0f} pips/"
                 f"{heat['SAFE']['n']}) → GUARANTEED"
             )
+    else:
+        # both grades cold on this side
         return None, (
-            f"{side_tag}{grade} cold ({heat[grade]['pips']:+.0f} pips/"
-            f"{heat[grade]['n']}) — skip"
+            f"{side_tag}both grades cold (SAFE {heat['SAFE']['pips']:+.0f}/"
+            f"GUAR {heat['GUARANTEED']['pips']:+.0f}) — skip"
         )
+    # Grade cold and can't switch — but if the SIDE is hot, keep hunting
+    # toward the daily pip goal instead of starving the working direction.
+    if side in ("BUY", "SELL"):
+        sheat = side_heat_map()
+        if not (sheat.get(side) or {}).get("cold"):
+            return grade, (
+                f"{side_tag}{grade} cold ({heat[grade]['pips']:+.0f}/"
+                f"{heat[grade]['n']}) but {side} hot — keep for pip goal"
+            )
     return None, (
-        f"{side_tag}both grades cold (SAFE {heat['SAFE']['pips']:+.0f}/"
-        f"GUAR {heat['GUARANTEED']['pips']:+.0f}) — skip"
+        f"{side_tag}{grade} cold ({heat[grade]['pips']:+.0f} pips/"
+        f"{heat[grade]['n']}) — skip"
     )
 
 
