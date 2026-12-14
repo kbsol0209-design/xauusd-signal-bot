@@ -234,6 +234,8 @@ NOTIFY_SKIPS = False
 HEARTBEAT_MINUTES = float(os.getenv("HEARTBEAT_MINUTES", "0"))  # 0 = no "still online" spam
 # After an SL, wait before the next entry (stops chase/revenge signals).
 COOLDOWN_MINUTES = float(os.getenv("COOLDOWN_MINUTES", "15"))
+# When behind the daily pip min, use a shorter SL cooldown so we can still hunt.
+DAILY_PIP_CATCHUP_COOLDOWN = float(os.getenv("DAILY_PIP_CATCHUP_COOLDOWN", "5"))
 # Consecutive realized $ losses → pause, then prefer a safer next entry.
 LOSS_PAUSE_USD = float(os.getenv("LOSS_PAUSE_USD", "7"))
 LOSS_PAUSE_MINUTES = float(os.getenv("LOSS_PAUSE_MINUTES", "30"))
@@ -592,11 +594,30 @@ def note_trade_result_for_loss_usd(state, result_usd, outcome):
     return True
 
 
+def effective_sl_cooldown_minutes():
+    """
+    SL cooldown. If behind daily pip floor, shorten so we can still chase the
+    300–500 goal with the hot side/grade filters (not revenge size — just pace).
+    """
+    mins = COOLDOWN_MINUTES
+    if DAILY_PIP_GOAL and is_gold() and DAILY_PIP_CATCHUP_COOLDOWN > 0:
+        try:
+            pips, _, _ = today_closed_pip_pnl()
+        except Exception:
+            pips = 0.0
+        if pips < DAILY_PIP_TARGET_MIN:
+            mins = min(mins, DAILY_PIP_CATCHUP_COOLDOWN)
+    return mins
+
+
 def apply_post_close_cooldown(state, outcome, result_usd):
     """Normal SL cooldown, or $ loss pause if losses piled up."""
     if note_trade_result_for_loss_usd(state, result_usd, outcome):
         return
-    mins = 5 if outcome in ("TP2", "TP3", "TP2_LOCK", "TP1_LOCK") else COOLDOWN_MINUTES
+    if outcome in ("TP2", "TP3", "TP2_LOCK", "TP1_LOCK"):
+        mins = 5
+    else:
+        mins = effective_sl_cooldown_minutes()
     state["cooldown_until"] = (
         pd.Timestamp.now(tz="UTC") + pd.Timedelta(minutes=mins)
     ).isoformat()
@@ -4222,6 +4243,19 @@ def main():
     status, detail = market_status()
     active = state.get("active")
     resumed = f"Resumed open {active['side']} from {fmt(active['entry'])}\n" if active else ""
+    goal_line = ""
+    if is_gold() and DAILY_PIP_GOAL:
+        day_pips, day_n, _ = today_closed_pip_pnl()
+        goal_line = (
+            f"🎯 Daily pip goal: {DAILY_PIP_TARGET_MIN:.0f}–{DAILY_PIP_TARGET_MAX:.0f} "
+            f"(today {day_pips:+.0f} / {day_n} trades)\n"
+            f"Grading: SAFE≥{GOLD_SCORE_SAFE} · GUAR≥{GOLD_SCORE_GUARANTEED} · "
+            f"streak≥{GOLD_MIN_STREAK}\n"
+            f"Adaptive: grade {'ON' if ADAPTIVE_GRADE else 'OFF'} · "
+            f"side {'ON' if ADAPTIVE_SIDE else 'OFF'} "
+            f"(skip cold, lean on hot)\n"
+            f"Catch-up SL cooldown: {DAILY_PIP_CATCHUP_COOLDOWN:.0f}m when behind min\n"
+        )
     send(
         f"Signal bot started — signal alerts ON\n"
         f"Auto-trade: {'ON' if autotrade.is_enabled() else 'OFF'} "
@@ -4232,6 +4266,7 @@ def main():
         f"Chart: M{SIGNAL_TF_MIN}\n"
         f"Brain: Kronos-{KRONOS_SIZE}, next {PRED_LEN * SIGNAL_TF_MIN} min\n"
         f"Journal: {journal_note}\n"
+        f"{goal_line}"
         f"{resumed}"
         f"{status.upper()} — {detail}\n\n"
         f"Entries are labeled RISKY / SAFE / GUARANTEED (confidence only).\n"
