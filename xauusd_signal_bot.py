@@ -236,6 +236,10 @@ DAILY_PIP_CATCHUP_STRONG_ONLY = os.getenv("DAILY_PIP_CATCHUP_STRONG_ONLY", "1").
 )
 # Strong SELL with SL ≤22 pips is the +184 path; wide SL strong GUAR bled — skip those in catch-up.
 GOLD_CATCHUP_MAX_SL_PIPS = float(os.getenv("GOLD_CATCHUP_MAX_SL_PIPS", "25"))
+# Catch-up: only early streak 3–4 (st5 tight GUAR SL'd in chop). 0 = no cap.
+GOLD_CATCHUP_MAX_STREAK = int(os.getenv("GOLD_CATCHUP_MAX_STREAK", "4"))
+# After this many consecutive SLs on same side+grade, pause that combo while behind.
+DAILY_PIP_CATCHUP_SL_STREAK_PAUSE = int(os.getenv("DAILY_PIP_CATCHUP_SL_STREAK_PAUSE", "2"))
 # Catch-up runners: after TP1, park SL at entry (BE) instead of TP1 so price can reach TP2.
 # Today's SELL TP1_LOCK left ~50 pips on the table vs TP2.
 DAILY_PIP_CATCHUP_HOLD_TP2 = os.getenv("DAILY_PIP_CATCHUP_HOLD_TP2", "1").strip() not in (
@@ -514,7 +518,7 @@ def gold_setup_score(
         score += 1
         parts.append("streak2 +1")
     elif st >= 5:
-        # Exhaustion penalty — but behind floor + tight SL is our edge; don't nuke those.
+        # Exhaustion −2. Catch-up + tight SL: waive only (no +2) — st5/+5 GUAR just SL'd.
         waive = False
         if (
             DAILY_PIP_CATCHUP_SL25_BONUS
@@ -527,9 +531,7 @@ def gold_setup_score(
             except Exception:
                 waive = False
         if waive:
-            # Same credit as streak 3–4 so tight catch-up hits GUARANTEED, not mid SAFE.
-            score += 2
-            parts.append(f"streak{st} +2 (catch-up tight, no exhaust)")
+            parts.append(f"streak{st} exhaust waived (catch-up tight SL)")
         else:
             score -= 2
             parts.append(f"streak{st} -2")
@@ -768,6 +770,33 @@ def _goal_keep_quality_ok(score=None, streak=None):
     return streak >= GOLD_GOAL_KEEP_MIN_STREAK
 
 
+def consecutive_sl_brake(side, grade):
+    """
+    True if the last N closed trades on this side+grade were all SL.
+    Stops catch-up from re-firing into a losing streak (2× SELL GUAR −20 just hit).
+    """
+    n = DAILY_PIP_CATCHUP_SL_STREAK_PAUSE
+    if n <= 0 or not side or not grade:
+        return False, 0
+    sym_sql, sym_params = journal_symbol_clause()
+    try:
+        df = JOURNAL.fetch_df(
+            f"SELECT outcome FROM trades "
+            f"WHERE {sym_sql} AND side=%s AND grade=%s "
+            f"AND outcome IS NOT NULL AND outcome <> 'open' "
+            f"ORDER BY opened_at DESC LIMIT %s",
+            sym_params + (side, grade, n),
+        )
+    except Exception:
+        return False, 0
+    if df is None or len(df) < n:
+        return False, 0
+    outs = [str(x).upper() for x in df["outcome"].tolist()]
+    if all(o == "SL" for o in outs):
+        return True, n
+    return False, 0
+
+
 def adapt_grade_choice(grade, score=None, side=None, streak=None):
     """
     If this side's grade is cold, switch to the other when score allows;
@@ -951,6 +980,19 @@ def daily_pip_goal_block(analysis):
                     )
                     notes.append(analysis["skip_reason"])
                     return "; ".join(notes)
+                try:
+                    st_i = int(streak or 0)
+                except (TypeError, ValueError):
+                    st_i = 0
+                if GOLD_CATCHUP_MAX_STREAK > 0 and st_i > GOLD_CATCHUP_MAX_STREAK:
+                    analysis["grade"] = None
+                    analysis["skip_reason"] = (
+                        f"behind goal ({pips_now:+.0f}/{DAILY_PIP_TARGET_MIN:.0f}) · "
+                        f"{side} hot but streak {st_i} > "
+                        f"{GOLD_CATCHUP_MAX_STREAK} max (chop) — skip"
+                    )
+                    notes.append(analysis["skip_reason"])
+                    return "; ".join(notes)
                 sl_pts = analysis.get("sl_points")
                 if sl_pts is not None and GOLD_CATCHUP_MAX_SL_PIPS > 0:
                     sl_pips = points_to_pips(float(sl_pts))
@@ -963,6 +1005,16 @@ def daily_pip_goal_block(analysis):
                         )
                         notes.append(analysis["skip_reason"])
                         return "; ".join(notes)
+                g_now = analysis.get("grade")
+                brake, n_sl = consecutive_sl_brake(side, g_now)
+                if brake:
+                    analysis["grade"] = None
+                    analysis["skip_reason"] = (
+                        f"behind goal ({pips_now:+.0f}/{DAILY_PIP_TARGET_MIN:.0f}) · "
+                        f"{side} {g_now} last {n_sl} were SL — pause"
+                    )
+                    notes.append(analysis["skip_reason"])
+                    return "; ".join(notes)
     if ADAPTIVE_GRADE and analysis.get("grade"):
         new_g, note = adapt_grade_choice(
             analysis.get("grade"),
