@@ -240,6 +240,8 @@ GOLD_CATCHUP_MAX_SL_PIPS = float(os.getenv("GOLD_CATCHUP_MAX_SL_PIPS", "25"))
 GOLD_CATCHUP_MAX_STREAK = int(os.getenv("GOLD_CATCHUP_MAX_STREAK", "4"))
 # After this many consecutive SLs on same side+grade, pause that combo while behind.
 DAILY_PIP_CATCHUP_SL_STREAK_PAUSE = int(os.getenv("DAILY_PIP_CATCHUP_SL_STREAK_PAUSE", "2"))
+# Only count those SLs if the newest one is within this many minutes (avoids permanent lock).
+DAILY_PIP_CATCHUP_SL_PAUSE_MINUTES = float(os.getenv("DAILY_PIP_CATCHUP_SL_PAUSE_MINUTES", "45"))
 # Catch-up runners: after TP1, park SL at entry (BE) instead of TP1 so price can reach TP2.
 # Today's SELL TP1_LOCK left ~50 pips on the table vs TP2.
 DAILY_PIP_CATCHUP_HOLD_TP2 = os.getenv("DAILY_PIP_CATCHUP_HOLD_TP2", "1").strip() not in (
@@ -772,8 +774,9 @@ def _goal_keep_quality_ok(score=None, streak=None):
 
 def consecutive_sl_brake(side, grade):
     """
-    True if the last N closed trades on this side+grade were all SL.
-    Stops catch-up from re-firing into a losing streak (2× SELL GUAR −20 just hit).
+    True if the last N closed trades on this side+grade were all SL
+    and the newest is within DAILY_PIP_CATCHUP_SL_PAUSE_MINUTES.
+    Stops catch-up from re-firing into a losing streak; auto-clears with time.
     """
     n = DAILY_PIP_CATCHUP_SL_STREAK_PAUSE
     if n <= 0 or not side or not grade:
@@ -781,7 +784,7 @@ def consecutive_sl_brake(side, grade):
     sym_sql, sym_params = journal_symbol_clause()
     try:
         df = JOURNAL.fetch_df(
-            f"SELECT outcome FROM trades "
+            f"SELECT outcome, opened_at FROM trades "
             f"WHERE {sym_sql} AND side=%s AND grade=%s "
             f"AND outcome IS NOT NULL AND outcome <> 'open' "
             f"ORDER BY opened_at DESC LIMIT %s",
@@ -792,9 +795,18 @@ def consecutive_sl_brake(side, grade):
     if df is None or len(df) < n:
         return False, 0
     outs = [str(x).upper() for x in df["outcome"].tolist()]
-    if all(o == "SL" for o in outs):
-        return True, n
-    return False, 0
+    if not all(o == "SL" for o in outs):
+        return False, 0
+    try:
+        newest = pd.Timestamp(df["opened_at"].iloc[0])
+        if newest.tzinfo is None:
+            newest = newest.tz_localize("UTC")
+        age_m = (pd.Timestamp.now(tz="UTC") - newest).total_seconds() / 60.0
+        if age_m > DAILY_PIP_CATCHUP_SL_PAUSE_MINUTES:
+            return False, 0
+    except Exception:
+        pass
+    return True, n
 
 
 def adapt_grade_choice(grade, score=None, side=None, streak=None):
