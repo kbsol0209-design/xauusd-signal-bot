@@ -174,12 +174,15 @@ GOLD_SKIP_SAFE_GUARANTEED = os.getenv("GOLD_SKIP_SAFE_GUARANTEED", "0").strip() 
 GOLD_SCORE_GRADING = os.getenv("GOLD_SCORE_GRADING", "1").strip() not in (
     "0", "false", "False", "no",
 )
-# v3 tiers: GUARANTEED ≥3 · SAFE ≥2 · RISKY ≥0 (off by default).
-GOLD_SCORE_GUARANTEED = int(os.getenv("GOLD_SCORE_GUARANTEED", "3"))
+# v3 tiers: GUARANTEED ≥4 (score3 bled) · SAFE ≥2 · RISKY ≥0 (off).
+GOLD_SCORE_GUARANTEED = int(os.getenv("GOLD_SCORE_GUARANTEED", "4"))
 GOLD_SCORE_SAFE = int(os.getenv("GOLD_SCORE_SAFE", "2"))
 GOLD_SCORE_RISKY = int(os.getenv("GOLD_SCORE_RISKY", "0"))
 # Hard gate: never send gold without this early streak (streak 1 was −$54 post-v3).
 GOLD_MIN_STREAK = int(os.getenv("GOLD_MIN_STREAK", "2"))
+# Mid-band score (between SAFE and GUAR) needs a stronger streak or it is skipped.
+# Journal: score3 ≈ −390 pips recently; streak3+ was the only soft rescue.
+GOLD_MID_SCORE_MIN_STREAK = int(os.getenv("GOLD_MID_SCORE_MIN_STREAK", "3"))
 # RISKY withheld unless turned on.
 GOLD_SEND_RISKY = os.getenv("GOLD_SEND_RISKY", "0").strip() not in (
     "0", "false", "False", "no",
@@ -210,6 +213,13 @@ ADAPTIVE_GRADE = os.getenv("ADAPTIVE_GRADE", "1").strip() not in (
 ADAPTIVE_GRADE_LOOKBACK = int(os.getenv("ADAPTIVE_GRADE_LOOKBACK", "6"))
 ADAPTIVE_GRADE_MIN_TRADES = int(os.getenv("ADAPTIVE_GRADE_MIN_TRADES", "3"))
 ADAPTIVE_GRADE_BLEED_PIPS = float(os.getenv("ADAPTIVE_GRADE_BLEED_PIPS", "-40"))
+# Same idea for BUY vs SELL — recent BUY farmed SL while SELL carried days toward 300+.
+ADAPTIVE_SIDE = os.getenv("ADAPTIVE_SIDE", "1").strip() not in (
+    "0", "false", "False", "no",
+)
+ADAPTIVE_SIDE_LOOKBACK = int(os.getenv("ADAPTIVE_SIDE_LOOKBACK", "8"))
+ADAPTIVE_SIDE_MIN_TRADES = int(os.getenv("ADAPTIVE_SIDE_MIN_TRADES", "4"))
+ADAPTIVE_SIDE_BLEED_PIPS = float(os.getenv("ADAPTIVE_SIDE_BLEED_PIPS", "-80"))
 # After TP1/TP2, park SL this many account-$ away from the TP (not told to channel).
 LOCK_USD_MARGIN = float(os.getenv("LOCK_USD_MARGIN", "3"))
 # Last-candle confirm gate. Stats showed candle-blocked SAFE setups were winners —
@@ -694,6 +704,61 @@ def adapt_grade_choice(grade, score=None):
     )
 
 
+def side_heat_map():
+    """Rolling closed-trade heat per BUY/SELL."""
+    out = {
+        "BUY": {"n": 0, "pips": 0.0, "cold": False},
+        "SELL": {"n": 0, "pips": 0.0, "cold": False},
+    }
+    if not ADAPTIVE_SIDE:
+        return out
+    sym_sql, sym_params = journal_symbol_clause()
+    try:
+        df = JOURNAL.fetch_df(
+            f"SELECT side, result_pts, opened_at FROM trades "
+            f"WHERE {sym_sql} AND outcome IS NOT NULL AND outcome <> 'open' "
+            f"AND side IN ('BUY','SELL') "
+            f"ORDER BY opened_at DESC LIMIT %s",
+            sym_params + (max(ADAPTIVE_SIDE_LOOKBACK * 3, 24),),
+        )
+    except Exception:
+        return out
+    if df is None or df.empty:
+        return out
+    for side in ("BUY", "SELL"):
+        part = df[df["side"] == side].head(ADAPTIVE_SIDE_LOOKBACK)
+        if part.empty:
+            continue
+        pips = float(_stats_pips(part).sum())
+        n = len(part)
+        out[side] = {
+            "n": n,
+            "pips": pips,
+            "cold": n >= ADAPTIVE_SIDE_MIN_TRADES and pips <= ADAPTIVE_SIDE_BLEED_PIPS,
+        }
+    return out
+
+
+def adapt_side_choice(side):
+    """Skip a cold side when the other side is not also cold. Returns (ok, note)."""
+    if not side or not ADAPTIVE_SIDE or not is_gold():
+        return True, None
+    heat = side_heat_map()
+    h = heat.get(side) or {}
+    if not h.get("cold"):
+        return True, None
+    other = "SELL" if side == "BUY" else "BUY"
+    o = heat.get(other) or {}
+    if o.get("cold"):
+        return False, (
+            f"both sides cold (BUY {heat['BUY']['pips']:+.0f}/"
+            f"SELL {heat['SELL']['pips']:+.0f}) — skip"
+        )
+    return False, (
+        f"{side} cold ({h['pips']:+.0f} pips/{h['n']}) — lean on {other}"
+    )
+
+
 def daily_pip_goal_hit():
     """True when today's closed pips already at/above the max target."""
     if not DAILY_PIP_GOAL or not is_gold():
@@ -704,7 +769,7 @@ def daily_pip_goal_hit():
 
 def daily_pip_goal_block(analysis):
     """
-    Apply daily goal stop + adaptive grade to a gold analysis dict.
+    Apply daily goal stop + adaptive grade/side to a gold analysis dict.
     Mutates analysis grade/reason; returns note string or None.
     """
     if not analysis or not is_gold():
@@ -719,6 +784,14 @@ def daily_pip_goal_block(analysis):
                 f"(target {DAILY_PIP_TARGET_MIN:.0f}–{DAILY_PIP_TARGET_MAX:.0f})"
             )
             notes.append(analysis["skip_reason"])
+            return "; ".join(notes)
+    if ADAPTIVE_SIDE and analysis.get("grade"):
+        ok, note = adapt_side_choice(analysis.get("side"))
+        if note:
+            notes.append(note)
+        if not ok:
+            analysis["grade"] = None
+            analysis["skip_reason"] = note or "adaptive side skip"
             return "; ".join(notes)
     if ADAPTIVE_GRADE and analysis.get("grade"):
         new_g, note = adapt_grade_choice(
@@ -1833,8 +1906,17 @@ def analyze(last_close, pred, last_candle):
                 f"gold needs streak {GOLD_MIN_STREAK}+ (have {streak})"
             )
         elif score >= GOLD_SCORE_GUARANTEED:
-            # GUARANTEED also requires min streak (already gated above).
             grade = "SAFE" if GOLD_GUARANTEED_AS_SAFE else "GUARANTEED"
+        elif (
+            GOLD_SCORE_SAFE < score < GOLD_SCORE_GUARANTEED
+            and streak < GOLD_MID_SCORE_MIN_STREAK
+        ):
+            # Soft mid scores (e.g. 3 when GUAR is 4) bled unless streak is strong.
+            grade = None
+            skip_reason = (
+                f"gold mid-score {score:+d} needs streak "
+                f"{GOLD_MID_SCORE_MIN_STREAK}+ (have {streak})"
+            )
         elif score >= GOLD_SCORE_SAFE:
             grade = "SAFE"
         elif score >= GOLD_SCORE_RISKY and GOLD_SEND_RISKY:
@@ -2578,6 +2660,15 @@ def stats_text(state=None, all_time=False):
                     f"{g}: last {h.get('n', 0)} → {h.get('pips', 0):+.0f} pips ({tag})"
                 )
             lines.append("If one grade bleeds, bot switches to the other.")
+        if ADAPTIVE_SIDE:
+            sheat = side_heat_map()
+            for side in ("BUY", "SELL"):
+                h = sheat.get(side) or {}
+                tag = "COLD — skip" if h.get("cold") else "ok"
+                lines.append(
+                    f"{side}: last {h.get('n', 0)} → {h.get('pips', 0):+.0f} pips ({tag})"
+                )
+            lines.append("If one side bleeds, bot leans on the other.")
         lines.append("")
 
     if state and state.get("active"):
