@@ -763,6 +763,15 @@ def adapt_grade_choice(grade, score=None, side=None, streak=None):
                 f"{side_tag}SAFE cold ({heat['SAFE']['pips']:+.0f} pips/"
                 f"{heat['SAFE']['n']}) → GUARANTEED"
             )
+        # Behind floor: promote strong mid-score SAFE → GUARANTEED (working grade).
+        if grade == "SAFE" and _goal_keep_quality_ok(score=score, streak=streak):
+            behind, _pips = behind_daily_pip_floor()
+            if behind:
+                return "GUARANTEED", (
+                    f"{side_tag}SAFE cold ({heat['SAFE']['pips']:+.0f}/"
+                    f"{heat['SAFE']['n']}) → GUARANTEED catch-up strong "
+                    f"(score{score:+d}/st{streak})"
+                )
     else:
         # both grades cold on this side
         return None, (
@@ -4441,6 +4450,12 @@ def main():
     status, detail = market_status()
     active = state.get("active")
     resumed = f"Resumed open {active['side']} from {fmt(active['entry'])}\n" if active else ""
+    deploy = (
+        (os.getenv("RAILWAY_GIT_COMMIT_SHA") or os.getenv("GITHUB_SHA") or "")[:7]
+        or "local"
+    )
+    state["deploy_sha"] = deploy
+    save_state(state)
     goal_line = ""
     if is_gold() and DAILY_PIP_GOAL:
         day_pips, day_n, _ = today_closed_pip_pnl()
@@ -4453,6 +4468,7 @@ def main():
             f"side {'ON' if ADAPTIVE_SIDE else 'OFF'} "
             f"(skip cold, lean on hot)\n"
             f"Catch-up SL cooldown: {DAILY_PIP_CATCHUP_COOLDOWN:.0f}m when behind min\n"
+            f"Build: {deploy}\n"
         )
     send(
         f"Signal bot started — signal alerts ON\n"
