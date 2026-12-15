@@ -2083,6 +2083,34 @@ def behind_daily_pip_floor():
     return pips < DAILY_PIP_TARGET_MIN, pips
 
 
+def want_hold_to_tp2(sig):
+    """
+    When behind the 300 floor on the fixed book, park SL at BE after TP1
+    so a winner can bank TP2 (+100) instead of TP1_LOCK (+50).
+    Applies live even if the trade was opened without the flag.
+    """
+    if not sig or not DAILY_PIP_CATCHUP_HOLD_TP2:
+        return False
+    if not is_gold(sig.get("symbol")):
+        return False
+    if not GOLD_FIXED_PIPS and not sig.get("catchup_hold_tp2"):
+        return False
+    behind, _ = behind_daily_pip_floor()
+    if not behind:
+        return False
+    if not catchup_allowed():
+        return False
+    grade = (sig.get("grade") or "").upper()
+    if grade == "GUARANTEED":
+        return True
+    # Strong SAFE only.
+    try:
+        st = int(sig.get("streak") or 0)
+    except (TypeError, ValueError):
+        st = 0
+    return st >= GOLD_GOAL_KEEP_MIN_STREAK
+
+
 def early_streak(closes, last_close, side):
     """
     Count how many forecast closes in a row, starting from candle 1, keep pushing
@@ -2582,8 +2610,9 @@ def _apply_bar(t, hi, lo, ct, events, lock_time):
         t["tp1_hit"] = True
         events.append("TP1")
         if MOVE_SL_TO_TP1_AFTER_TP1 and not t.get("sl_locked"):
-            # Catch-up: BE lock after TP1 so runners can still reach TP2.
-            if t.get("catchup_hold_tp2"):
+            # Catch-up / behind-goal: BE after TP1 so runners can still reach TP2 (+100).
+            if t.get("catchup_hold_tp2") or want_hold_to_tp2(t):
+                t["catchup_hold_tp2"] = True
                 t["sl"] = float(t["entry"])
                 t["catchup_be"] = True
             else:
@@ -4613,10 +4642,26 @@ def build_and_send_signal(state, a, reason, scan_id, preface=None):
                     f"(behind {pips_now:+.0f}/{DAILY_PIP_TARGET_MIN:.0f})"
                 )
         elif GOLD_FIXED_PIPS and behind:
+            # Keep fixed 50/100/150 distances, but hold→TP2 so winners bank +100 toward 300.
+            if (
+                catchup_allowed()
+                and side in ("BUY", "SELL")
+                and DAILY_PIP_CATCHUP_HOLD_TP2
+            ):
+                sheat = side_heat_map()
+                strong = _goal_keep_quality_ok(
+                    score=a.get("gold_score"), streak=a.get("streak")
+                )
+                if (
+                    not (sheat.get(side) or {}).get("cold")
+                    and (grade == "GUARANTEED" or strong)
+                ):
+                    catchup_hold_tp2 = True
+            hold = " · hold→TP2 (BE after TP1)" if catchup_hold_tp2 else ""
             catchup_note = (
                 f"behind goal {pips_now:+.0f}/{DAILY_PIP_TARGET_MIN:.0f} · "
                 f"fixed book −{GOLD_SL_PIPS:.0f}/+{GOLD_TP1_PIPS:.0f}/"
-                f"+{GOLD_TP2_PIPS:.0f}/+{GOLD_TP3_PIPS:.0f}"
+                f"+{GOLD_TP2_PIPS:.0f}/+{GOLD_TP3_PIPS:.0f}{hold}"
             )
         tp1, tp2, tp3 = gold_tp_points(
             level_pts["sl_points"], tp_src, tp2_r=tp2_r, tp3_r=tp3_r
