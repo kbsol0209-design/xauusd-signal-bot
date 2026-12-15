@@ -256,7 +256,15 @@ DAILY_PIP_CATCHUP_STRONG_ONLY = os.getenv("DAILY_PIP_CATCHUP_STRONG_ONLY", "1").
     "0", "false", "False", "no",
 )
 # Strong SELL with SL ≤22 pips is the +184 path; wide SL strong GUAR bled — skip those in catch-up.
+# Under GOLD_FIXED_PIPS the book IS 50 — never require tighter than the fixed SL.
 GOLD_CATCHUP_MAX_SL_PIPS = float(os.getenv("GOLD_CATCHUP_MAX_SL_PIPS", "25"))
+
+
+def gold_max_sl_pips_gate():
+    """Effective max SL for catch-up / thaw gates (respects fixed 50 book)."""
+    if GOLD_FIXED_PIPS:
+        return max(GOLD_CATCHUP_MAX_SL_PIPS, GOLD_SL_PIPS)
+    return GOLD_CATCHUP_MAX_SL_PIPS
 # Catch-up streak ceiling. 5 = allow st5 (today's +57 TP2 was st5); 0 = no cap.
 # Rely on SL-streak pause for chop, not a hard st4 wall.
 GOLD_CATCHUP_MAX_STREAK = int(os.getenv("GOLD_CATCHUP_MAX_STREAK", "5"))
@@ -267,7 +275,11 @@ DAILY_PIP_CATCHUP_SL_PAUSE_MINUTES = float(os.getenv("DAILY_PIP_CATCHUP_SL_PAUSE
 # If UTC-day gold pips already ≤ this, stop catch-up overrides (stop digging).
 DAILY_PIP_CATCHUP_ABORT_BELOW = float(os.getenv("DAILY_PIP_CATCHUP_ABORT_BELOW", "0"))
 # Hard day stop: no new gold entries once day pips ≤ this (circuit breaker).
-DAILY_PIP_LOSS_STOP = float(os.getenv("DAILY_PIP_LOSS_STOP", "-50"))
+# v4 fixed 50-pip SL: −50 = one SL ends the day and kills recovery (Dec 10 sim
+# stopped at −50 then would have been +450). Default −150 = 3R under the book.
+DAILY_PIP_LOSS_STOP = float(
+    os.getenv("DAILY_PIP_LOSS_STOP", "-150" if GOLD_V4 else "-50")
+)
 # Both-cold thaw: skip Asia (00–06 UTC) — overnight SELL GUAR farmed SL today.
 GOLD_THAW_SKIP_ASIA = os.getenv("GOLD_THAW_SKIP_ASIA", "1").strip() not in (
     "0", "false", "False", "no",
@@ -1207,14 +1219,15 @@ def daily_pip_goal_block(analysis):
                     notes.append(analysis["skip_reason"])
                     return "; ".join(notes)
                 sl_pts = analysis.get("sl_points")
-                if sl_pts is not None and GOLD_CATCHUP_MAX_SL_PIPS > 0:
+                sl_cap = gold_max_sl_pips_gate()
+                if sl_pts is not None and sl_cap > 0:
                     sl_pips = points_to_pips(float(sl_pts))
-                    if sl_pips > GOLD_CATCHUP_MAX_SL_PIPS:
+                    if sl_pips > sl_cap:
                         analysis["grade"] = None
                         analysis["skip_reason"] = (
                             f"behind goal ({pips_now:+.0f}/{DAILY_PIP_TARGET_MIN:.0f}) · "
                             f"{side} hot but SL {sl_pips:.0f}p > "
-                            f"{GOLD_CATCHUP_MAX_SL_PIPS:.0f}p max — skip"
+                            f"{sl_cap:.0f}p max — skip"
                         )
                         notes.append(analysis["skip_reason"])
                         return "; ".join(notes)
@@ -1250,13 +1263,14 @@ def daily_pip_goal_block(analysis):
             "cold"
         ):
             sl_pts = analysis.get("sl_points")
-            if sl_pts is not None and GOLD_CATCHUP_MAX_SL_PIPS > 0:
+            sl_cap = gold_max_sl_pips_gate()
+            if sl_pts is not None and sl_cap > 0:
                 sl_pips = points_to_pips(float(sl_pts))
-                if sl_pips > GOLD_CATCHUP_MAX_SL_PIPS:
+                if sl_pips > sl_cap:
                     analysis["grade"] = None
                     analysis["skip_reason"] = (
                         f"thaw blocked — SL {sl_pips:.0f}p > "
-                        f"{GOLD_CATCHUP_MAX_SL_PIPS:.0f}p max"
+                        f"{sl_cap:.0f}p max"
                     )
                     notes.append(analysis["skip_reason"])
     joined = "; ".join(notes) if notes else None
@@ -2474,7 +2488,10 @@ def analyze(last_close, pred, last_candle):
         skip_reason = None
         reason += f" | {grade} ENTRY · {gold_band}"
     elif is_gold() and grade in ("SAFE", "GUARANTEED") and gold_band != "outer":
-        if GOLD_SKIP_SAFE_GUARANTEED:
+        if gold_band == "v4":
+            # Already stamped "GUARANTEED/SAFE ENTRY · v4" above — don't MARK twice.
+            skip_reason = None
+        elif GOLD_SKIP_SAFE_GUARANTEED:
             skip_reason = f"gold {grade} skipped (journal weak)"
             grade = None
             reason += f" | SKIP: {skip_reason}"
@@ -4512,19 +4529,26 @@ def step(state):
         # New UTC day (or goal no longer hit after /clearstats edge cases).
         state["daily_goal_notified"] = False
         save_state(state)
+    utc_day = pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%d")
+    if state.get("daily_loss_stop_day") != utc_day:
+        # New UTC day — clear latch (do NOT clear mid-day if threshold was raised).
+        state["daily_loss_stop_notified"] = False
+        state["daily_loss_stop_day"] = utc_day
+        save_state(state)
     loss_stop, loss_pips = daily_loss_stop_hit()
     if loss_stop and not state.get("daily_loss_stop_notified"):
         send(
             f"🛑 Daily loss stop\n"
             f"{loss_pips:+.0f} pips today ≤ {DAILY_PIP_LOSS_STOP:.0f}\n"
             f"No new entries until tomorrow UTC.\n"
-            f"Both grades were bleeding — sitting out."
+            f"Sitting out — resume next UTC day."
         )
         state["daily_loss_stop_notified"] = True
+        state["daily_loss_stop_day"] = utc_day
         save_state(state)
-    if not loss_stop and state.get("daily_loss_stop_notified"):
-        state["daily_loss_stop_notified"] = False
-        save_state(state)
+    # Latch: once fired today, stay flat even if stop threshold is raised mid-day.
+    if state.get("daily_loss_stop_notified") and state.get("daily_loss_stop_day") == utc_day:
+        loss_stop = True
     allow_entry = not cooling and not news_block and not goal_hit and not loss_stop
     scan(state, allow_entry=allow_entry, allow_reverse=False)
 
