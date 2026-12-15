@@ -2466,7 +2466,10 @@ def analyze(last_close, pred, last_candle):
                 skip_reason = "not SAFE/GUARANTEED (BTC RISKY off)"
             else:
                 skip_reason = "not strong enough"
-        reason += f" | SKIP: {skip_reason}"
+        # v4 path already stamped SKIP into reason — don't double it.
+        skip_mark = f"SKIP: {skip_reason}"
+        if skip_mark not in reason:
+            reason += f" | {skip_mark}"
     elif gold_scored:
         skip_reason = None
         reason += f" | {grade} ENTRY · {gold_band}"
