@@ -239,10 +239,14 @@ GOLD_CATCHUP_MAX_SL_PIPS = float(os.getenv("GOLD_CATCHUP_MAX_SL_PIPS", "25"))
 # Catch-up streak ceiling. 5 = allow st5 (today's +57 TP2 was st5); 0 = no cap.
 # Rely on SL-streak pause for chop, not a hard st4 wall.
 GOLD_CATCHUP_MAX_STREAK = int(os.getenv("GOLD_CATCHUP_MAX_STREAK", "5"))
-# After this many consecutive SLs on same side+grade, pause that combo while behind.
+# After this many consecutive SL/BE on same side+grade, pause that combo while behind.
 DAILY_PIP_CATCHUP_SL_STREAK_PAUSE = int(os.getenv("DAILY_PIP_CATCHUP_SL_STREAK_PAUSE", "2"))
-# Only count those SLs if the newest one is within this many minutes (avoids permanent lock).
-DAILY_PIP_CATCHUP_SL_PAUSE_MINUTES = float(os.getenv("DAILY_PIP_CATCHUP_SL_PAUSE_MINUTES", "45"))
+# Only count those if the newest one is within this many minutes (45m was too short — overnight bleed).
+DAILY_PIP_CATCHUP_SL_PAUSE_MINUTES = float(os.getenv("DAILY_PIP_CATCHUP_SL_PAUSE_MINUTES", "180"))
+# If UTC-day gold pips already ≤ this, stop catch-up overrides (stop digging).
+DAILY_PIP_CATCHUP_ABORT_BELOW = float(os.getenv("DAILY_PIP_CATCHUP_ABORT_BELOW", "0"))
+# Hard day stop: no new gold entries once day pips ≤ this (circuit breaker).
+DAILY_PIP_LOSS_STOP = float(os.getenv("DAILY_PIP_LOSS_STOP", "-50"))
 # Catch-up runners: after TP1, park SL at entry (BE) instead of TP1 so price can reach TP2.
 # Today's SELL TP1_LOCK left ~50 pips on the table vs TP2.
 DAILY_PIP_CATCHUP_HOLD_TP2 = os.getenv("DAILY_PIP_CATCHUP_HOLD_TP2", "1").strip() not in (
@@ -796,7 +800,8 @@ def consecutive_sl_brake(side, grade):
     if df is None or len(df) < n:
         return False, 0
     outs = [str(x).upper() for x in df["outcome"].tolist()]
-    if not all(o == "SL" for o in outs):
+    # BE is a failed catch-up runner — counts toward pause (was resetting the SL streak).
+    if not all(o in ("SL", "BE") for o in outs):
         return False, 0
     try:
         newest = pd.Timestamp(df["opened_at"].iloc[0])
@@ -810,11 +815,33 @@ def consecutive_sl_brake(side, grade):
     return True, n
 
 
+def catchup_allowed():
+    """Catch-up overrides only while day is still non-negative (stop digging)."""
+    if not DAILY_PIP_GOAL or not is_gold():
+        return False
+    try:
+        pips, _, _ = today_closed_pip_pnl()
+    except Exception:
+        return False
+    return pips >= DAILY_PIP_CATCHUP_ABORT_BELOW
+
+
+def daily_loss_stop_hit():
+    """Circuit breaker: day already lost too much — no new gold entries."""
+    if not is_gold() or DAILY_PIP_LOSS_STOP >= 0:
+        return False, 0.0
+    try:
+        pips, _, _ = today_closed_pip_pnl()
+    except Exception:
+        return False, 0.0
+    return pips <= DAILY_PIP_LOSS_STOP, pips
+
+
 def adapt_grade_choice(grade, score=None, side=None, streak=None):
     """
     If this side's grade is cold, switch to the other when score allows;
     otherwise skip. Heat is per-side so hot SELL SAFE survives BUY SAFE bleed.
-    Hot-side keep requires streak≥GOLD_GOAL_KEEP_MIN_STREAK.
+    Never keep a cold grade for the pip goal — that dug Dec 14–15 deeper.
     """
     if not grade or not ADAPTIVE_GRADE or not is_gold():
         return grade, None
@@ -843,8 +870,12 @@ def adapt_grade_choice(grade, score=None, side=None, streak=None):
                 f"{side_tag}SAFE cold ({heat['SAFE']['pips']:+.0f} pips/"
                 f"{heat['SAFE']['n']}) → GUARANTEED"
             )
-        # Behind floor: promote strong mid-score SAFE → GUARANTEED (working grade).
-        if grade == "SAFE" and _goal_keep_quality_ok(score=score, streak=streak):
+        # Behind + day still green: promote strong SAFE → GUAR only if GUAR not cold.
+        if (
+            grade == "SAFE"
+            and catchup_allowed()
+            and _goal_keep_quality_ok(score=score, streak=streak)
+        ):
             behind, _pips = behind_daily_pip_floor()
             if behind:
                 return "GUARANTEED", (
@@ -858,19 +889,7 @@ def adapt_grade_choice(grade, score=None, side=None, streak=None):
             f"{side_tag}both grades cold (SAFE {heat['SAFE']['pips']:+.0f}/"
             f"GUAR {heat['GUARANTEED']['pips']:+.0f}) — skip"
         )
-    # Grade cold and can't switch — keep only strong setups on a hot side.
-    if side in ("BUY", "SELL"):
-        sheat = side_heat_map()
-        if not (sheat.get(side) or {}).get("cold"):
-            if _goal_keep_quality_ok(score=score, streak=streak):
-                return grade, (
-                    f"{side_tag}{grade} cold ({heat[grade]['pips']:+.0f}/"
-                    f"{heat[grade]['n']}) but {side} hot · strong — keep for pip goal"
-                )
-            return None, (
-                f"{side_tag}{grade} cold · {side} hot but weak "
-                f"(need streak≥{GOLD_GOAL_KEEP_MIN_STREAK}) — skip"
-            )
+    # Cold grade, can't switch — SKIP. No more "keep for pip goal" (made it worse).
     return None, (
         f"{side_tag}{grade} cold ({heat[grade]['pips']:+.0f} pips/"
         f"{heat[grade]['n']}) — skip"
@@ -944,7 +963,6 @@ def daily_pip_goal_block(analysis):
     """
     Apply daily goal stop + adaptive grade/side to a gold analysis dict.
     Mutates analysis grade/reason; returns note string or None.
-    When behind the daily pip floor, never starve a hot side over a cold grade label.
     """
     if not analysis or not is_gold():
         return None
@@ -952,6 +970,14 @@ def daily_pip_goal_block(analysis):
     original_grade = analysis.get("grade")
     side = analysis.get("side")
     day_pips = None
+    stopped, stop_pips = daily_loss_stop_hit()
+    if stopped and analysis.get("grade"):
+        analysis["grade"] = None
+        analysis["skip_reason"] = (
+            f"daily loss stop {stop_pips:+.0f} ≤ {DAILY_PIP_LOSS_STOP:.0f} — no new entries"
+        )
+        notes.append(analysis["skip_reason"])
+        return "; ".join(notes)
     if DAILY_PIP_GOAL:
         day_pips, n, _ = today_closed_pip_pnl()
         if day_pips >= DAILY_PIP_TARGET_MAX and analysis.get("grade"):
@@ -971,9 +997,10 @@ def daily_pip_goal_block(analysis):
             analysis["skip_reason"] = note or "adaptive side skip"
             return "; ".join(notes)
     streak = analysis.get("streak")
-    # Behind floor on a hot side: streak≥3 + tight SL only (st2/sc3 false-GUAR just SL'd).
+    # Behind floor on a hot side: streak≥3 + tight SL only — only while day still ≥ 0.
     if (
         DAILY_PIP_CATCHUP_STRONG_ONLY
+        and catchup_allowed()
         and analysis.get("grade")
         and side in ("BUY", "SELL")
     ):
@@ -4276,7 +4303,20 @@ def step(state):
         # New UTC day (or goal no longer hit after /clearstats edge cases).
         state["daily_goal_notified"] = False
         save_state(state)
-    allow_entry = not cooling and not news_block and not goal_hit
+    loss_stop, loss_pips = daily_loss_stop_hit()
+    if loss_stop and not state.get("daily_loss_stop_notified"):
+        send(
+            f"🛑 Daily loss stop\n"
+            f"{loss_pips:+.0f} pips today ≤ {DAILY_PIP_LOSS_STOP:.0f}\n"
+            f"No new entries until tomorrow UTC.\n"
+            f"Both grades were bleeding — sitting out."
+        )
+        state["daily_loss_stop_notified"] = True
+        save_state(state)
+    if not loss_stop and state.get("daily_loss_stop_notified"):
+        state["daily_loss_stop_notified"] = False
+        save_state(state)
+    allow_entry = not cooling and not news_block and not goal_hit and not loss_stop
     scan(state, allow_entry=allow_entry, allow_reverse=False)
 
 
@@ -4307,7 +4347,7 @@ def build_and_send_signal(state, a, reason, scan_id, preface=None):
         tp2_r = tp3_r = None
         catchup_note = None
         behind, pips_now = behind_daily_pip_floor()
-        if behind and side in ("BUY", "SELL"):
+        if behind and catchup_allowed() and side in ("BUY", "SELL"):
             sheat = side_heat_map()
             strong = _goal_keep_quality_ok(
                 score=a.get("gold_score"), streak=a.get("streak")
