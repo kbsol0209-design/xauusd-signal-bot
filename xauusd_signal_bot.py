@@ -970,17 +970,53 @@ def adapt_grade_choice_v4(grade, side=None):
     """
     Week study: streak-3 GUARANTEED is primary. SAFE (streak 2/4) only when
     its rolling win rate beats or matches GUARANTEED — otherwise lean primary.
+    Goal rule: if a grade is bleeding (cold), skip it; if both cold and the
+    UTC day is already red, sit out — do not thaw-dig toward −150.
     """
     if not grade:
         return grade, None
+    side_tag = f"{side} " if side else ""
+    heat = grade_heat_map(side=side)
+    g_h = heat.get("GUARANTEED") or {}
+    s_h = heat.get("SAFE") or {}
+    g_cold = bool(g_h.get("cold"))
+    s_cold = bool(s_h.get("cold"))
+    try:
+        day_pips, _, _ = today_closed_pip_pnl()
+    except Exception:
+        day_pips = 0.0
+
+    # Both grades bleeding + day already red → flat (Dec 15: −60 then −110 dig).
+    if g_cold and s_cold and day_pips < 0:
+        return None, (
+            f"{side_tag}both grades cold · day {day_pips:+.0f} — sit out"
+        )
+
+    if grade == "GUARANTEED":
+        if g_cold and not s_cold:
+            return None, (
+                f"{side_tag}GUARANTEED cold ({g_h.get('pips', 0):+.0f}) — lean SAFE"
+            )
+        if g_cold and s_cold:
+            # Day flat/green only — allow primary structure to thaw.
+            return grade, (
+                f"{side_tag}thaw GUAR primary (day {day_pips:+.0f})"
+            )
+        return grade, None
+
+    if grade != "SAFE":
+        return grade, None
+
+    if s_cold and not g_cold:
+        return None, (
+            f"{side_tag}SAFE cold ({s_h.get('pips', 0):+.0f}) — lean GUARANTEED"
+        )
+    if s_cold:
+        return None, f"{side_tag}SAFE cold — skip"
+
     wr_map = grade_winrate_map(side=side)
     g = wr_map.get("GUARANTEED") or {}
     s = wr_map.get("SAFE") or {}
-    side_tag = f"{side} " if side else ""
-    if grade == "GUARANTEED":
-        return grade, None
-    if grade != "SAFE":
-        return grade, None
     g_n, s_n = int(g.get("n") or 0), int(s.get("n") or 0)
     g_wr, s_wr = g.get("wr"), s.get("wr")
     # Primary healthy → skip secondary.
