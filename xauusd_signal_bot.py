@@ -884,7 +884,19 @@ def adapt_grade_choice(grade, score=None, side=None, streak=None):
                     f"(score{score:+d}/st{streak})"
                 )
     else:
-        # both grades cold on this side
+        # Both grades cold — strict thaw only (else tomorrow is a permanent lockout).
+        # Native GUAR + streak≥3 + score≥GUAR. No SAFE, no catch-up promote.
+        if (
+            grade == "GUARANTEED"
+            and score is not None
+            and score >= GOLD_SCORE_GUARANTEED
+            and _goal_keep_quality_ok(score=score, streak=streak)
+        ):
+            return grade, (
+                f"{side_tag}both grades cold (SAFE {heat['SAFE']['pips']:+.0f}/"
+                f"GUAR {heat['GUARANTEED']['pips']:+.0f}) — thaw GUAR strong "
+                f"(score{score:+d}/st{streak})"
+            )
         return None, (
             f"{side_tag}both grades cold (SAFE {heat['SAFE']['pips']:+.0f}/"
             f"GUAR {heat['GUARANTEED']['pips']:+.0f}) — skip"
@@ -1068,26 +1080,24 @@ def daily_pip_goal_block(analysis):
             analysis["grade"] = new_g
             if new_g is None:
                 analysis["skip_reason"] = note or "adaptive grade skip"
-    # Behind min target: restore only strong setups on a HOT side.
-    if (
-        DAILY_PIP_GOAL
-        and original_grade
-        and analysis.get("grade") is None
-        and side in ("BUY", "SELL")
-    ):
-        if day_pips is None:
-            day_pips, _, _ = today_closed_pip_pnl()
-        if day_pips < DAILY_PIP_TARGET_MIN:
-            sheat = side_heat_map()
-            if not (sheat.get(side) or {}).get("cold") and _goal_keep_quality_ok(
-                score=analysis.get("gold_score"), streak=streak
-            ):
-                analysis["grade"] = original_grade
-                analysis["skip_reason"] = None
-                notes.append(
-                    f"behind goal ({day_pips:+.0f}/{DAILY_PIP_TARGET_MIN:.0f}) · "
-                    f"{side} hot · strong — keep {original_grade}"
-                )
+    # No "restore cold grade for pip goal" — that override dug Dec 14–15 deeper.
+    # Thaw (both-cold → strong native GUAR) lives in adapt_grade_choice only.
+    # Thaw / any post-cold GUAR still needs tight SL.
+    if analysis.get("grade") == "GUARANTEED" and side in ("BUY", "SELL"):
+        heat = grade_heat_map(side=side)
+        if (heat.get("SAFE") or {}).get("cold") and (heat.get("GUARANTEED") or {}).get(
+            "cold"
+        ):
+            sl_pts = analysis.get("sl_points")
+            if sl_pts is not None and GOLD_CATCHUP_MAX_SL_PIPS > 0:
+                sl_pips = points_to_pips(float(sl_pts))
+                if sl_pips > GOLD_CATCHUP_MAX_SL_PIPS:
+                    analysis["grade"] = None
+                    analysis["skip_reason"] = (
+                        f"thaw blocked — SL {sl_pips:.0f}p > "
+                        f"{GOLD_CATCHUP_MAX_SL_PIPS:.0f}p max"
+                    )
+                    notes.append(analysis["skip_reason"])
     return "; ".join(notes) if notes else None
 
 
