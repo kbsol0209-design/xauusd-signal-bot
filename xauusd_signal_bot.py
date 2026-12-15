@@ -169,9 +169,30 @@ GOLD_MARK_SAFE_GUARANTEED = os.getenv("GOLD_MARK_SAFE_GUARANTEED", "1").strip() 
 GOLD_SKIP_SAFE_GUARANTEED = os.getenv("GOLD_SKIP_SAFE_GUARANTEED", "0").strip() not in (
     "0", "false", "False", "no",
 )
-# Gold v3 score grading. 0 = old agree-band rules.
+# Gold v4 (week study Dec 7–15): fixed 50/100/150 TPs, SL 50, streak-3 primary.
+# Replaces v3 score grading when ON. Adaptive side/grade by rolling win rate.
+GOLD_V4 = os.getenv("GOLD_V4", "1").strip() not in ("0", "false", "False", "no")
+GOLD_FIXED_PIPS = os.getenv("GOLD_FIXED_PIPS", "1" if GOLD_V4 else "0").strip() not in (
+    "0", "false", "False", "no",
+)
+GOLD_SL_PIPS = float(os.getenv("GOLD_SL_PIPS", "50"))
+GOLD_TP1_PIPS = float(os.getenv("GOLD_TP1_PIPS", "50"))
+GOLD_TP2_PIPS = float(os.getenv("GOLD_TP2_PIPS", "100"))
+GOLD_TP3_PIPS = float(os.getenv("GOLD_TP3_PIPS", "150"))
+# Hours that lost on gold over the study week (UTC).
+GOLD_V4_BAD_HOURS = {
+    int(x) for x in os.getenv("GOLD_V4_BAD_HOURS", "1,4,7,8,13,20,23").split(",") if x.strip().isdigit()
+}
+# Primary = streak 3 (GUARANTEED). Secondary = streak 2/4 (SAFE) only if WR allows.
+GOLD_V4_PRIMARY_STREAK = int(os.getenv("GOLD_V4_PRIMARY_STREAK", "3"))
+GOLD_V4_SECONDARY_STREAKS = {
+    int(x) for x in os.getenv("GOLD_V4_SECONDARY_STREAKS", "2,4").split(",") if x.strip().isdigit()
+}
+GOLD_V4_WR_LOOKBACK = int(os.getenv("GOLD_V4_WR_LOOKBACK", "8"))
+GOLD_V4_WR_MIN_TRADES = int(os.getenv("GOLD_V4_WR_MIN_TRADES", "4"))
+# Gold v3 score grading. 0 = old agree-band rules. Ignored when GOLD_V4=1.
 # Dec 11 bleed: streak≤1 / score1 / Asia+SL bonuses over-graded junk → tighten.
-GOLD_SCORE_GRADING = os.getenv("GOLD_SCORE_GRADING", "1").strip() not in (
+GOLD_SCORE_GRADING = os.getenv("GOLD_SCORE_GRADING", "0" if GOLD_V4 else "1").strip() not in (
     "0", "false", "False", "no",
 )
 # v3 tiers: GUARANTEED ≥4 (score3 bled) · SAFE ≥2 · RISKY ≥0 (off).
@@ -367,6 +388,91 @@ def pip_size(symbol=None):
 def points_to_pips(points, symbol=None):
     """Convert internal POINT units to display pips."""
     return float(points) * POINT / pip_size(symbol)
+
+
+def pips_to_points(pips, symbol=None):
+    """Convert display pips to internal POINT units."""
+    return float(pips) * pip_size(symbol) / POINT
+
+
+def gold_fixed_level_points():
+    """v4 1:1:2:3 book — SL 50 / TP1 50 / TP2 100 / TP3 150 pips."""
+    return (
+        pips_to_points(GOLD_SL_PIPS),
+        pips_to_points(GOLD_TP1_PIPS),
+        pips_to_points(GOLD_TP2_PIPS),
+        pips_to_points(GOLD_TP3_PIPS),
+    )
+
+
+def gold_v4_structure_grade(streak, hour_utc, move):
+    """
+    Week study (Dec 7–15): streak==3 + avoid weak hours = +1079 pips / 72% WR.
+    streak 2/4 = secondary. streak 1/5+ and bad hours = skip.
+    """
+    try:
+        streak = int(streak or 0)
+        hour_utc = int(hour_utc)
+    except (TypeError, ValueError):
+        return None, "bad streak/hour"
+    if float(move or 0) <= 0:
+        return None, "no directional move"
+    if hour_utc in GOLD_V4_BAD_HOURS:
+        return None, f"hour {hour_utc:02d} UTC weak in week study"
+    if streak == GOLD_V4_PRIMARY_STREAK:
+        return "GUARANTEED", None
+    if streak in GOLD_V4_SECONDARY_STREAKS:
+        return "SAFE", None
+    if streak >= 5:
+        return None, "streak 5+ exhaustion (week study)"
+    return None, f"need streak {GOLD_V4_PRIMARY_STREAK} (or {sorted(GOLD_V4_SECONDARY_STREAKS)}) — have {streak}"
+
+
+def grade_winrate_map(side=None):
+    """Rolling win rate per SAFE/GUARANTEED for adaptive switch."""
+    out = {
+        "SAFE": {"n": 0, "wins": 0, "wr": None, "pips": 0.0},
+        "GUARANTEED": {"n": 0, "wins": 0, "wr": None, "pips": 0.0},
+    }
+    if not is_gold():
+        return out
+    sym_sql, sym_params = journal_symbol_clause()
+    side = (side or "").upper() or None
+    try:
+        if side in ("BUY", "SELL"):
+            df = JOURNAL.fetch_df(
+                f"SELECT grade, result_pts, outcome FROM trades "
+                f"WHERE {sym_sql} AND outcome IS NOT NULL AND outcome <> 'open' "
+                f"AND grade IN ('SAFE','GUARANTEED') AND side=%s "
+                f"ORDER BY opened_at DESC LIMIT %s",
+                sym_params + (side, max(GOLD_V4_WR_LOOKBACK * 3, 24)),
+            )
+        else:
+            df = JOURNAL.fetch_df(
+                f"SELECT grade, result_pts, outcome FROM trades "
+                f"WHERE {sym_sql} AND outcome IS NOT NULL AND outcome <> 'open' "
+                f"AND grade IN ('SAFE','GUARANTEED') "
+                f"ORDER BY opened_at DESC LIMIT %s",
+                sym_params + (max(GOLD_V4_WR_LOOKBACK * 3, 24),),
+            )
+    except Exception:
+        return out
+    if df is None or df.empty:
+        return out
+    for grade in ("SAFE", "GUARANTEED"):
+        part = df[df["grade"] == grade].head(GOLD_V4_WR_LOOKBACK)
+        if part.empty:
+            continue
+        pips = _stats_pips(part)
+        wins = int((pips > 0).sum())
+        n = len(part)
+        out[grade] = {
+            "n": n,
+            "wins": wins,
+            "wr": (wins / n) if n else None,
+            "pips": float(pips.sum()),
+        }
+    return out
 
 
 def pips_between(side, entry, exit_price, symbol=None):
@@ -841,6 +947,48 @@ def daily_loss_stop_hit():
     return pips <= DAILY_PIP_LOSS_STOP, pips
 
 
+def adapt_grade_choice_v4(grade, side=None):
+    """
+    Week study: streak-3 GUARANTEED is primary. SAFE (streak 2/4) only when
+    its rolling win rate beats or matches GUARANTEED — otherwise lean primary.
+    """
+    if not grade:
+        return grade, None
+    wr_map = grade_winrate_map(side=side)
+    g = wr_map.get("GUARANTEED") or {}
+    s = wr_map.get("SAFE") or {}
+    side_tag = f"{side} " if side else ""
+    if grade == "GUARANTEED":
+        return grade, None
+    if grade != "SAFE":
+        return grade, None
+    g_n, s_n = int(g.get("n") or 0), int(s.get("n") or 0)
+    g_wr, s_wr = g.get("wr"), s.get("wr")
+    # Primary healthy → skip secondary.
+    if g_n >= GOLD_V4_WR_MIN_TRADES and g_wr is not None and g_wr >= 0.45:
+        return None, (
+            f"{side_tag}SAFE off — GUARANTEED WR {g_wr:.0%} ({g_n}) leads · "
+            f"lean primary streak-3"
+        )
+    # Secondary leads → take it (grade switch).
+    if (
+        s_n >= GOLD_V4_WR_MIN_TRADES
+        and s_wr is not None
+        and (g_wr is None or s_wr >= g_wr)
+    ):
+        return grade, (
+            f"{side_tag}SAFE on — WR {s_wr:.0%} ({s_n}) ≥ GUAR "
+            f"{(g_wr if g_wr is not None else 0):.0%} · switched"
+        )
+    # Primary struggling or thin sample — allow secondary.
+    if g_n < GOLD_V4_WR_MIN_TRADES or (g_wr is not None and g_wr < 0.40):
+        return grade, f"{side_tag}SAFE secondary (GUAR thin/weak)"
+    return None, (
+        f"{side_tag}SAFE skipped — wait for streak-3 primary "
+        f"(GUAR WR {(g_wr if g_wr is not None else 0):.0%})"
+    )
+
+
 def adapt_grade_choice(grade, score=None, side=None, streak=None):
     """
     If this side's grade is cold, switch to the other when score allows;
@@ -849,6 +997,8 @@ def adapt_grade_choice(grade, score=None, side=None, streak=None):
     """
     if not grade or not ADAPTIVE_GRADE or not is_gold():
         return grade, None
+    if GOLD_V4:
+        return adapt_grade_choice_v4(grade, side=side)
     heat = grade_heat_map(side=side)
     cold = {g for g, h in heat.items() if h.get("cold")}
     if not cold or grade not in cold:
@@ -1109,7 +1259,10 @@ def daily_pip_goal_block(analysis):
                         f"{GOLD_CATCHUP_MAX_SL_PIPS:.0f}p max"
                     )
                     notes.append(analysis["skip_reason"])
-    return "; ".join(notes) if notes else None
+    joined = "; ".join(notes) if notes else None
+    if joined:
+        analysis["adapt_note"] = joined
+    return joined
 
 
 def cancel_active_trade(state, reason, outcome="CANCELLED", notify_channel=False, channel_reason=None):
@@ -1873,7 +2026,9 @@ def sl_points_for(entry, adverse_pts=0.0, lot=None, symbol=None):
     if is_crypto(symbol):
         pct_pts = (abs(float(entry)) * CRYPTO_SL_PCT) / POINT
         return int(max(CRYPTO_SL_POINTS_FLOOR, pct_pts, SL_POINTS))
-    # Gold / metals: structure from adverse forecast, capped by $ risk.
+    # Gold v4: flat 50-pip stop (1R). Else structure from adverse + $ risk cap.
+    if is_gold(symbol) and GOLD_FIXED_PIPS:
+        return int(max(1, pips_to_points(GOLD_SL_PIPS, symbol)))
     cap = max_sl_points_for_risk(lot=lot, symbol=symbol)
     struct = float(adverse_pts or 0.0) * 1.25 + GOLD_SL_CUSHION_POINTS
     sl = max(struct, GOLD_SL_FLOOR_POINTS)
@@ -1881,7 +2036,10 @@ def sl_points_for(entry, adverse_pts=0.0, lot=None, symbol=None):
 
 
 def gold_tp_points(sl_pts, tp_source, tp2_r=None, tp3_r=None):
-    """TPs as R-multiples of SL, stretched if Kronos target is farther."""
+    """TPs as R-multiples of SL, or fixed 50/100/150 when GOLD_FIXED_PIPS."""
+    if GOLD_FIXED_PIPS:
+        _sl, tp1, tp2, tp3 = gold_fixed_level_points()
+        return float(tp1), float(tp2), float(tp3)
     sl_pts = float(sl_pts)
     src = float(max(tp_source, sl_pts))
     r2 = float(tp2_r if tp2_r is not None else GOLD_TP2_R)
@@ -2126,7 +2284,10 @@ def analyze(last_close, pred, last_candle):
         min_rr = 0.8
 
     if is_gold():
-        tp1_pts, tp2_pts, tp3_pts = gold_tp_points(sl_pts, tp_source)
+        if GOLD_FIXED_PIPS:
+            sl_pts, tp1_pts, tp2_pts, tp3_pts = gold_fixed_level_points()
+        else:
+            tp1_pts, tp2_pts, tp3_pts = gold_tp_points(sl_pts, tp_source)
     else:
         tp2_pts = max(tp_source, MIN_TP2_POINTS, sl_pts)
         # GUARANTEED targets sit on the early window so we take profit before the stall.
@@ -2193,7 +2354,20 @@ def analyze(last_close, pred, last_candle):
     skip_reason = None
     gold_scored = False
     gold_score = None
-    if is_gold() and GOLD_SCORE_GRADING:
+    if is_gold() and GOLD_V4:
+        hour_utc = int(pd.Timestamp.now(tz="UTC").hour)
+        grade, skip_reason = gold_v4_structure_grade(streak, hour_utc, move)
+        gold_band = "v4"
+        risk_tier = "primary" if grade == "GUARANTEED" else ("secondary" if grade == "SAFE" else "normal")
+        reason += (
+            f" | v4 streak {streak} hour {hour_utc:02d} "
+            f"book SL{GOLD_SL_PIPS:.0f}/TP{GOLD_TP1_PIPS:.0f}-{GOLD_TP2_PIPS:.0f}-{GOLD_TP3_PIPS:.0f}"
+        )
+        if grade:
+            reason += f" | {grade} ENTRY · v4"
+        elif skip_reason:
+            reason += f" | SKIP: {skip_reason}"
+    elif is_gold() and GOLD_SCORE_GRADING:
         gold_scored = True
         if GOLD_CORE_MIN <= agree <= GOLD_CORE_MAX:
             gold_band = "core"
@@ -3591,94 +3765,94 @@ def timeframe_label():
 
 
 def owner_signal_message(sig):
-    """Private DM only — VIP ET card (channel keeps its own HTML format)."""
+    """Private admin DM — short, scannable card."""
     grade = sig.get("grade") or "SAFE"
-    meta = GRADE_META.get(grade, GRADE_META["SAFE"])
     side = sig["side"]
     sym = sig.get("symbol") or SYMBOL
-    side_mark = "🟢" if side == "BUY" else "🔴"
-    grade_mark = {"GUARANTEED": "🟢🟢", "SAFE": "🟡", "RISKY": "🔴"}.get(grade, meta["mark"])
     lot = lot_of(sig)
     tp3 = sig.get("tp3", sig["tp2"])
-    tp1_usd = abs(pnl_usd(sig["entry"], sig["tp1"], side, lot, sym))
-    tp2_usd = abs(pnl_usd(sig["entry"], sig["tp2"], side, lot, sym))
-    tp3_usd = abs(pnl_usd(sig["entry"], tp3, side, lot, sym))
-    sl_usd = abs(pnl_usd(sig["entry"], sig["sl"], side, lot, sym))
     tp1_pips = pips_from_entry(sig, sig["tp1"])
     tp2_pips = pips_from_entry(sig, sig["tp2"])
     tp3_pips = pips_from_entry(sig, tp3)
     sl_pips = pips_from_entry(sig, sig["sl"])
-    band = (sig.get("gold_band") or "—").capitalize() if sig.get("gold_band") else "—"
-    risk_note = meta.get("note") or "Solid setup · Normal risk"
-    if is_gold(sym) and GOLD_MARK_SAFE_GUARANTEED and grade in ("SAFE", "GUARANTEED"):
-        caution = "⚠️ Grade-based signal. Consider position risk carefully."
-    else:
-        caution = "⚠️ Manage risk. Not financial advice."
-
+    sl_usd = abs(pnl_usd(sig["entry"], sig["sl"], side, lot, sym))
+    tp1_usd = abs(pnl_usd(sig["entry"], sig["tp1"], side, lot, sym))
+    tp2_usd = abs(pnl_usd(sig["entry"], sig["tp2"], side, lot, sym))
+    tp3_usd = abs(pnl_usd(sig["entry"], tp3, side, lot, sym))
+    streak = sig.get("streak")
     agree = float(sig.get("agree") or 0)
-    with_it = sig.get("with_it")
-    pred_n = sig.get("pred_n")
-    if with_it is not None and pred_n:
-        agree_txt = f"{agree:.0%} ({with_it}/{pred_n})"
-    else:
-        agree_txt = f"{agree:.0%}"
     end_pips = sig.get("end_pips")
     if end_pips is None and sig.get("end_pts") is not None:
         end_pips = points_to_pips(sig["end_pts"], sym)
-    adverse_pips = sig.get("adverse_pips")
-    if adverse_pips is None and sig.get("adverse_pts") is not None:
-        adverse_pips = points_to_pips(sig["adverse_pts"], sym)
-    streak = sig.get("streak")
-    streak_txt = f"{streak}/{GUARANTEED_STREAK}" if streak is not None else "—"
-    score = sig.get("gold_score")
-    score_txt = f"{int(score):+d}" if score is not None else "—"
-    candle = sig.get("candle_note") or ("OFF" if not REQUIRE_CANDLE else "—")
-    rr = float(sig.get("rr") or 0)
-    tf = f"M{SIGNAL_TF_MIN} · {SIGNAL_TF_MIN} Minutes"
-
-    forecast_line = (
-        f"{'+' if (end_pips or 0) >= 0 else ''}{end_pips:.0f} Pips"
-        if end_pips is not None
-        else "—"
+    grade_tag = {
+        "GUARANTEED": "PRIMARY · streak-3",
+        "SAFE": "SECONDARY · streak 2/4",
+        "RISKY": "RISKY",
+    }.get(grade, grade)
+    day_line = ""
+    wr_line = ""
+    note_line = ""
+    if is_gold(sym) and DAILY_PIP_GOAL:
+        try:
+            day_pips, day_n, _ = today_closed_pip_pnl()
+            need = max(0.0, DAILY_PIP_TARGET_MIN - day_pips)
+            if day_pips >= DAILY_PIP_TARGET_MAX:
+                day_line = (
+                    f"Day {day_pips:+.0f}p ({day_n}) · DONE "
+                    f"(≥{DAILY_PIP_TARGET_MAX:.0f})\n"
+                )
+            elif day_pips >= DAILY_PIP_TARGET_MIN:
+                day_line = (
+                    f"Day {day_pips:+.0f}p ({day_n}) · in goal band "
+                    f"{DAILY_PIP_TARGET_MIN:.0f}–{DAILY_PIP_TARGET_MAX:.0f}\n"
+                )
+            else:
+                day_line = (
+                    f"Day {day_pips:+.0f}p ({day_n}) · need {need:.0f}p more "
+                    f"(goal {DAILY_PIP_TARGET_MIN:.0f}–{DAILY_PIP_TARGET_MAX:.0f})\n"
+                )
+        except Exception:
+            day_line = ""
+        try:
+            wr_map = grade_winrate_map(side=side)
+            g, s = wr_map.get("GUARANTEED") or {}, wr_map.get("SAFE") or {}
+            def _wr(h):
+                if h.get("wr") is None:
+                    return f"n={h.get('n') or 0}"
+                return f"{h['wr']:.0%} n={h.get('n') or 0}"
+            wr_line = f"WR {side}  GUAR {_wr(g)} · SAFE {_wr(s)}\n"
+        except Exception:
+            wr_line = ""
+    adapt = (sig.get("adapt_note") or "").strip()
+    if adapt:
+        note_line = f"Note  {adapt}\n"
+    forecast = f"{end_pips:+.0f}p" if end_pips is not None else "—"
+    book = (
+        f"Book  −{abs(sl_pips):.0f} / +{abs(tp1_pips):.0f} / "
+        f"+{abs(tp2_pips):.0f} / +{abs(tp3_pips):.0f}\n"
+        if is_gold(sym) and GOLD_FIXED_PIPS
+        else ""
     )
-    adverse_line = f"{adverse_pips:.0f} Pips" if adverse_pips is not None else "—"
-
     return (
-        f"🔰 {BRAND_NAME}\n"
-        f"{_STATS_RULE}\n\n"
-        f"{grade_mark} {grade} ENTRY\n"
-        f"{side_mark} {side} {pretty_symbol(sym)}\n"
-        f"⏱ Timeframe: {tf}\n\n"
-        f"{risk_note}\n"
-        f"{caution}\n\n"
-        f"📍 TRADE DETAILS\n"
-        f"{_STATS_RULE}\n"
-        f"🎯 Entry: {fmt(sig['entry'])}\n"
-        f"🛑 Stop Loss: {fmt(sig['sl'])}\n"
-        f"📉 Risk: {sl_pips:.0f} Pips · ${sl_usd:.2f}\n\n"
-        f"💰 TAKE PROFIT TARGETS\n"
-        f"{_STATS_RULE}\n"
-        f"🟢 TP1: {fmt(sig['tp1'])} · +{tp1_pips:.0f} Pips · +${tp1_usd:.2f}\n"
-        f"🟢 TP2: {fmt(sig['tp2'])} · +{tp2_pips:.0f} Pips · +${tp2_usd:.2f}\n"
-        f"🟢 TP3: {fmt(tp3)} · +{tp3_pips:.0f} Pips · +${tp3_usd:.2f}\n\n"
-        f"📦 POSITION SIZE\n"
-        f"Lot Size: {lot:.2f}\n"
-        f"Grade: {grade} · {band}\n\n"
-        f"🧠 MARKET ANALYSIS\n"
-        f"{_STATS_RULE}\n"
-        f"• Kronos forecast: {forecast_line}\n"
-        f"• Forecast agreement: {agree_txt}\n"
-        f"• Streak: {streak_txt}\n"
-        f"• Adverse movement: {adverse_line}\n"
-        f"• Risk/Reward: 1:{rr:.2f}\n"
-        f"• Signal score: {score_txt}\n"
-        f"• Candle confirmation: {candle}\n\n"
-        f"📡 TRADE MANAGEMENT\n"
-        f"Plan: TP3 or SL\n"
-        f"Bot monitors the trade live.\n\n"
-        f"{_STATS_RULE}\n"
-        f"🔰 {BRAND_NAME}\n"
-        f"Trade Smart. Trade With Confidence."
+        f"{BRAND_NAME} · ADMIN\n"
+        f"{'─' * 22}\n"
+        f"{side} {pretty_symbol(sym)} · {grade}\n"
+        f"{grade_tag}\n"
+        f"{book}"
+        f"M{SIGNAL_TF_MIN} · streak {streak if streak is not None else '—'} · "
+        f"agree {agree:.0%} · fc {forecast}\n"
+        f"{day_line}"
+        f"{wr_line}"
+        f"{note_line}"
+        f"{'─' * 22}\n"
+        f"Entry  {fmt(sig['entry'])}\n"
+        f"SL     {fmt(sig['sl'])}   (−{abs(sl_pips):.0f}p · ${sl_usd:.2f})\n"
+        f"TP1    {fmt(sig['tp1'])}   (+{abs(tp1_pips):.0f}p · ${tp1_usd:.2f})\n"
+        f"TP2    {fmt(sig['tp2'])}   (+{abs(tp2_pips):.0f}p · ${tp2_usd:.2f})\n"
+        f"TP3    {fmt(tp3)}   (+{abs(tp3_pips):.0f}p · ${tp3_usd:.2f})\n"
+        f"Lot    {lot:.2f}\n"
+        f"{'─' * 22}\n"
+        f"Risk 1 : 1 : 2 : 3  ·  bot manages live"
     )
 
 
@@ -3789,80 +3963,91 @@ def channel_closed_win_message(sig, pips):
     )
 
 
+def _owner_day_tail(sym):
+    if not is_gold(sym) or not DAILY_PIP_GOAL:
+        return ""
+    try:
+        day_pips, day_n, _ = today_closed_pip_pnl()
+        need = max(0.0, DAILY_PIP_TARGET_MIN - day_pips)
+        if day_pips >= DAILY_PIP_TARGET_MAX:
+            return f"\nDay {day_pips:+.0f}p ({day_n}) · goal done"
+        if day_pips >= DAILY_PIP_TARGET_MIN:
+            return f"\nDay {day_pips:+.0f}p ({day_n}) · in band"
+        return f"\nDay {day_pips:+.0f}p ({day_n}) · need {need:.0f}p"
+    except Exception:
+        return ""
+
+
 def owner_event_message(sig, event, price):
     side, sym = sig["side"], sig.get("symbol") or SYMBOL
     lot = lot_of(sig)
     gained = pnl_usd(sig["entry"], price, side, lot, sym)
     pips = pips_between(side, sig["entry"], price, sym)
     head = f"{side} {pretty_symbol(sym)} · {sig.get('grade') or '—'}"
+    day = _owner_day_tail(sym)
     if event == "TP1":
         return (
-            f"✅ TP1 HIT\n"
+            f"TP1 HIT\n"
             f"{head}\n"
-            f"+{pips:.0f} pips\n"
-            f"We won {money(gained)}\n"
-            f"Still running → TP2 / TP3"
+            f"+{pips:.0f}p · {money(gained)}\n"
+            f"Still open → TP2 / TP3"
+            f"{day}"
         )
     if event in ("TP1_LOCK",):
         return (
-            f"✅ TP1 BANKED — CLOSED\n"
+            f"CLOSED · TP1\n"
             f"{head}\n"
-            f"+{pips:.0f} pips\n"
-            f"We won {money(gained)}\n"
-            f"Signal done"
+            f"+{pips:.0f}p · {money(gained)}"
+            f"{day}"
         )
     if event == "BE":
         return (
-            f"➖ BREAKEVEN — CLOSED\n"
+            f"CLOSED · BE\n"
             f"{head}\n"
-            f"{pips:+.0f} pips (held for TP2, pulled back)\n"
-            f"Scratch · catch-up runner"
+            f"Scratch after TP1 pullback"
+            f"{day}"
         )
     if event == "TP2":
         return (
-            f"✅ TP2 HIT\n"
+            f"TP2 HIT\n"
             f"{head}\n"
-            f"+{pips:.0f} pips\n"
-            f"We won {money(gained)}\n"
-            f"Still running → TP3"
+            f"+{pips:.0f}p · {money(gained)}\n"
+            f"Still open → TP3"
+            f"{day}"
         )
     if event in ("TP2_LOCK",):
         return (
-            f"✅ TP2 BANKED — CLOSED\n"
+            f"CLOSED · TP2\n"
             f"{head}\n"
-            f"+{pips:.0f} pips\n"
-            f"We won {money(gained)}\n"
-            f"Signal done"
+            f"+{pips:.0f}p · {money(gained)}"
+            f"{day}"
         )
     if event == "TP3":
         return (
-            f"✅ TP3 CLOSED\n"
+            f"CLOSED · TP3\n"
             f"{head}\n"
-            f"+{pips:.0f} pips\n"
-            f"We won {money(gained)}\n"
-            f"Winner — signal done"
+            f"+{pips:.0f}p · {money(gained)}"
+            f"{day}"
         )
     if event == "SL":
         return (
-            f"🛑 SL — SIGNAL CLOSED\n"
+            f"CLOSED · SL\n"
             f"{head}\n"
-            f"{pips:+.0f} pips\n"
-            f"Result {money(gained)}\n"
-            f"Status: closed"
+            f"{pips:+.0f}p · {money(gained)}"
+            f"{day}"
         )
     if event == "EXPIRED":
         return (
-            f"⏱ TIMED OUT\n"
+            f"EXPIRED\n"
             f"{head}\n"
-            f"{pips:+.0f} pips\n"
-            f"Result {money(gained)}\n"
-            f"Status: expired — TP3 / SL never hit"
+            f"{pips:+.0f}p · {money(gained)}"
+            f"{day}"
         )
     return (
-        f"📊 {event}\n"
+        f"{event}\n"
         f"{head}\n"
-        f"{pips:+.0f} pips\n"
-        f"{money(gained)}"
+        f"{pips:+.0f}p · {money(gained)}"
+        f"{day}"
     )
 
 
@@ -4368,7 +4553,13 @@ def build_and_send_signal(state, a, reason, scan_id, preface=None):
         tp2_r = tp3_r = None
         catchup_note = None
         behind, pips_now = behind_daily_pip_floor()
-        if behind and catchup_allowed() and side in ("BUY", "SELL"):
+        # v4 fixed book stays 50/100/150 — no catch-up R stretch.
+        if (
+            not GOLD_FIXED_PIPS
+            and behind
+            and catchup_allowed()
+            and side in ("BUY", "SELL")
+        ):
             sheat = side_heat_map()
             strong = _goal_keep_quality_ok(
                 score=a.get("gold_score"), streak=a.get("streak")
@@ -4385,6 +4576,12 @@ def build_and_send_signal(state, a, reason, scan_id, preface=None):
                     f"catch-up TP R×{tp2_r:.1f}/×{tp3_r:.1f}{hold} "
                     f"(behind {pips_now:+.0f}/{DAILY_PIP_TARGET_MIN:.0f})"
                 )
+        elif GOLD_FIXED_PIPS and behind:
+            catchup_note = (
+                f"behind goal {pips_now:+.0f}/{DAILY_PIP_TARGET_MIN:.0f} · "
+                f"fixed book −{GOLD_SL_PIPS:.0f}/+{GOLD_TP1_PIPS:.0f}/"
+                f"+{GOLD_TP2_PIPS:.0f}/+{GOLD_TP3_PIPS:.0f}"
+            )
         tp1, tp2, tp3 = gold_tp_points(
             level_pts["sl_points"], tp_src, tp2_r=tp2_r, tp3_r=tp3_r
         )
@@ -4446,6 +4643,7 @@ def build_and_send_signal(state, a, reason, scan_id, preface=None):
         "adverse_pts": a.get("adverse_pts"),
         "gold_score": a.get("gold_score"),
         "candle_note": a.get("candle_note"),
+        "adapt_note": (a.get("adapt_note") or "").strip() or None,
     }
     JOURNAL.open_trade(sig)
     if preface:
@@ -4620,15 +4818,26 @@ def main():
     goal_line = ""
     if is_gold() and DAILY_PIP_GOAL:
         day_pips, day_n, _ = today_closed_pip_pnl()
+        if GOLD_V4:
+            grade_line = (
+                f"Gold v4: PRIMARY streak={GOLD_V4_PRIMARY_STREAK} · "
+                f"SECONDARY {sorted(GOLD_V4_SECONDARY_STREAKS)} · "
+                f"skip hours {sorted(GOLD_V4_BAD_HOURS)}\n"
+                f"Book: SL {GOLD_SL_PIPS:.0f} / TP {GOLD_TP1_PIPS:.0f}-"
+                f"{GOLD_TP2_PIPS:.0f}-{GOLD_TP3_PIPS:.0f} (1:1:2:3)\n"
+                f"WR switch: lean grade with better recent win rate\n"
+            )
+        else:
+            grade_line = (
+                f"Grading: SAFE≥{GOLD_SCORE_SAFE} · GUAR≥{GOLD_SCORE_GUARANTEED} · "
+                f"streak≥{GOLD_MIN_STREAK}\n"
+            )
         goal_line = (
-            f"🎯 Daily pip goal: {DAILY_PIP_TARGET_MIN:.0f}–{DAILY_PIP_TARGET_MAX:.0f} "
-            f"(today {day_pips:+.0f} / {day_n} trades)\n"
-            f"Grading: SAFE≥{GOLD_SCORE_SAFE} · GUAR≥{GOLD_SCORE_GUARANTEED} · "
-            f"streak≥{GOLD_MIN_STREAK}\n"
-            f"Adaptive: grade {'ON' if ADAPTIVE_GRADE else 'OFF'} · "
-            f"side {'ON' if ADAPTIVE_SIDE else 'OFF'} "
-            f"(skip cold, lean on hot)\n"
-            f"Catch-up SL cooldown: {DAILY_PIP_CATCHUP_COOLDOWN:.0f}m when behind min\n"
+            f"Daily pip goal: {DAILY_PIP_TARGET_MIN:.0f}–{DAILY_PIP_TARGET_MAX:.0f} "
+            f"(today {day_pips:+.0f} / {day_n})\n"
+            f"{grade_line}"
+            f"Adaptive side {'ON' if ADAPTIVE_SIDE else 'OFF'} · "
+            f"loss stop {DAILY_PIP_LOSS_STOP:.0f}\n"
             f"Build: {deploy}\n"
         )
     send(
