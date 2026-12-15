@@ -4709,10 +4709,15 @@ def scan(state, allow_entry, allow_reverse=False):
     adapt_note = daily_pip_goal_block(a) if a else None
     reason = a["reason"] if a else "Kronos forecast is flat"
     if adapt_note:
+        skip_txt = (a.get("skip_reason") or "") if a else ""
+        # Avoid "SKIP: x | SKIP: x" when analyze already stamped skip_reason into reason.
         if a.get("grade"):
             reason += f" | {adapt_note}"
+        elif skip_txt and skip_txt in reason:
+            if adapt_note != skip_txt and adapt_note not in reason:
+                reason += f" | {adapt_note}"
         else:
-            reason += f" | SKIP: {a.get('skip_reason') or adapt_note}"
+            reason += f" | SKIP: {skip_txt or adapt_note}"
     active = state.get("active")
     reverse = bool(
         a and a.get("grade") and active and allow_reverse and should_reverse(active, a)
