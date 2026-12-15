@@ -247,6 +247,10 @@ DAILY_PIP_CATCHUP_SL_PAUSE_MINUTES = float(os.getenv("DAILY_PIP_CATCHUP_SL_PAUSE
 DAILY_PIP_CATCHUP_ABORT_BELOW = float(os.getenv("DAILY_PIP_CATCHUP_ABORT_BELOW", "0"))
 # Hard day stop: no new gold entries once day pips ≤ this (circuit breaker).
 DAILY_PIP_LOSS_STOP = float(os.getenv("DAILY_PIP_LOSS_STOP", "-50"))
+# Both-cold thaw: skip Asia (00–06 UTC) — overnight SELL GUAR farmed SL today.
+GOLD_THAW_SKIP_ASIA = os.getenv("GOLD_THAW_SKIP_ASIA", "1").strip() not in (
+    "0", "false", "False", "no",
+)
 # Catch-up runners: after TP1, park SL at entry (BE) instead of TP1 so price can reach TP2.
 # Today's SELL TP1_LOCK left ~50 pips on the table vs TP2.
 DAILY_PIP_CATCHUP_HOLD_TP2 = os.getenv("DAILY_PIP_CATCHUP_HOLD_TP2", "1").strip() not in (
@@ -886,6 +890,13 @@ def adapt_grade_choice(grade, score=None, side=None, streak=None):
     else:
         # Both grades cold — strict thaw only (else tomorrow is a permanent lockout).
         # Native GUAR + streak≥3 + score≥GUAR. No SAFE, no catch-up promote.
+        # Skip Asia hours — Dec 15 overnight SELL GUAR was mostly −20 SL.
+        hour_utc = int(pd.Timestamp.now(tz="UTC").hour)
+        if GOLD_THAW_SKIP_ASIA and 0 <= hour_utc <= 6:
+            return None, (
+                f"{side_tag}both grades cold — no Asia thaw "
+                f"(hour {hour_utc:02d} UTC)"
+            )
         if (
             grade == "GUARANTEED"
             and score is not None
