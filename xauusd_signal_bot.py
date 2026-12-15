@@ -277,9 +277,16 @@ DAILY_PIP_CATCHUP_ABORT_BELOW = float(os.getenv("DAILY_PIP_CATCHUP_ABORT_BELOW",
 # Hard day stop: no new gold entries once day pips ≤ this (circuit breaker).
 # v4 fixed 50-pip SL: −50 = one SL ends the day and kills recovery (Dec 10 sim
 # stopped at −50 then would have been +450). Default −150 = 3R under the book.
-DAILY_PIP_LOSS_STOP = float(
-    os.getenv("DAILY_PIP_LOSS_STOP", "-150" if GOLD_V4 else "-50")
-)
+# Floor at 3R even if Railway still has DAILY_PIP_LOSS_STOP=-50 from the dig era.
+_loss_raw = os.getenv("DAILY_PIP_LOSS_STOP")
+if _loss_raw is None or str(_loss_raw).strip() == "":
+    DAILY_PIP_LOSS_STOP = -150.0 if GOLD_V4 else -50.0
+else:
+    DAILY_PIP_LOSS_STOP = float(_loss_raw)
+if GOLD_V4 and GOLD_FIXED_PIPS:
+    _min_stop = -3.0 * GOLD_SL_PIPS  # 3R
+    if DAILY_PIP_LOSS_STOP > _min_stop:
+        DAILY_PIP_LOSS_STOP = _min_stop
 # Both-cold thaw: skip Asia (00–06 UTC) — overnight SELL GUAR farmed SL today.
 GOLD_THAW_SKIP_ASIA = os.getenv("GOLD_THAW_SKIP_ASIA", "1").strip() not in (
     "0", "false", "False", "no",
@@ -4530,9 +4537,11 @@ def step(state):
         state["daily_goal_notified"] = False
         save_state(state)
     utc_day = pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%d")
-    if state.get("daily_loss_stop_day") != utc_day:
-        # New UTC day — clear latch (do NOT clear mid-day if threshold was raised).
-        state["daily_loss_stop_notified"] = False
+    prev_loss_day = state.get("daily_loss_stop_day")
+    if prev_loss_day != utc_day:
+        # Real rollover from a previous stamped day → clear. First stamp / migrate → keep latch.
+        if prev_loss_day is not None:
+            state["daily_loss_stop_notified"] = False
         state["daily_loss_stop_day"] = utc_day
         save_state(state)
     loss_stop, loss_pips = daily_loss_stop_hit()
