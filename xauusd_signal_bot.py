@@ -982,9 +982,11 @@ def adapt_grade_choice_v4(grade, side=None):
     g_cold = bool(g_h.get("cold"))
     s_cold = bool(s_h.get("cold"))
     try:
-        day_pips, _, _ = today_closed_pip_pnl()
+        day_pips, day_n, _ = today_closed_pip_pnl()
     except Exception:
-        day_pips = 0.0
+        day_pips, day_n = 0.0, 0
+    # New UTC day with no closes yet — don't inherit yesterday's cold lock forever.
+    fresh_day = int(day_n or 0) == 0 and float(day_pips or 0) >= 0
 
     # Both grades bleeding + day already red → flat (Dec 15: −60 then −110 dig).
     if g_cold and s_cold and day_pips < 0:
@@ -1007,12 +1009,13 @@ def adapt_grade_choice_v4(grade, side=None):
     if grade != "SAFE":
         return grade, None
 
-    if s_cold and not g_cold:
+    if s_cold and not g_cold and not fresh_day:
         return None, (
             f"{side_tag}SAFE cold ({s_h.get('pips', 0):+.0f}) — lean GUARANTEED"
         )
-    if s_cold:
+    if s_cold and not fresh_day:
         return None, f"{side_tag}SAFE cold — skip"
+    # fresh_day + SAFE cold → fall through to WR switch (secondary can open the day)
 
     wr_map = grade_winrate_map(side=side)
     g = wr_map.get("GUARANTEED") or {}
@@ -1225,7 +1228,9 @@ def daily_pip_goal_block(analysis):
             analysis["skip_reason"] = note or "adaptive side skip"
             return "; ".join(notes)
     streak = analysis.get("streak")
-    # Behind floor on a hot side: streak≥3 + tight SL only — only while day still ≥ 0.
+    # Catch-up dig mode: streak≥3 + tight SL only when the day is already RED.
+    # Bug (Dec 16): treating "below 300" at +0 as catch-up killed every streak-2
+    # SAFE — secondary never fired and the day stayed silent.
     if (
         DAILY_PIP_CATCHUP_STRONG_ONLY
         and catchup_allowed()
@@ -1233,7 +1238,9 @@ def daily_pip_goal_block(analysis):
         and side in ("BUY", "SELL")
     ):
         behind, pips_now = behind_daily_pip_floor()
-        if behind:
+        # v4: only tighten when digging out of a hole, not all session until 300.
+        catchup_hole = behind and (pips_now < 0 if GOLD_V4 else True)
+        if catchup_hole:
             sheat = side_heat_map()
             if not (sheat.get(side) or {}).get("cold"):
                 if not _goal_keep_quality_ok(
