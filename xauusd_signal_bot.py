@@ -169,9 +169,10 @@ GOLD_MARK_SAFE_GUARANTEED = os.getenv("GOLD_MARK_SAFE_GUARANTEED", "1").strip() 
 GOLD_SKIP_SAFE_GUARANTEED = os.getenv("GOLD_SKIP_SAFE_GUARANTEED", "0").strip() not in (
     "0", "false", "False", "no",
 )
-# Gold v4 (week study Dec 7–15): fixed 50/100/150 TPs, SL 50, streak-3 primary.
-# Replaces v3 score grading when ON. Adaptive side/grade by rolling win rate.
+# Gold v4/v5 (week study Dec 7–15): fixed 50/100/150 TPs, SL 50, streak-3 primary.
+# v5 = structure-first: heat is UTC-day only so yesterday's bleed can't silence today.
 GOLD_V4 = os.getenv("GOLD_V4", "1").strip() not in ("0", "false", "False", "no")
+GOLD_V5 = os.getenv("GOLD_V5", "1").strip() not in ("0", "false", "False", "no")
 GOLD_FIXED_PIPS = os.getenv("GOLD_FIXED_PIPS", "1" if GOLD_V4 else "0").strip() not in (
     "0", "false", "False", "no",
 )
@@ -846,11 +847,19 @@ def today_closed_pip_pnl():
     return pips, len(df), by
 
 
+def _heat_today_sql():
+    """v5: only today's UTC closes count as heat — stops multi-day lockouts."""
+    if GOLD_V5 or GOLD_V4:
+        return "AND opened_at >= date_trunc('day', now() AT TIME ZONE 'UTC') "
+    return ""
+
+
 def grade_heat_map(side=None):
     """
     Rolling closed-trade heat per SAFE/GUARANTEED.
     If side is BUY/SELL, only that side's trades count — so BUY SAFE bleed
     does not block SELL SAFE (needed for the 300–500 pip daily goal).
+    v5: scoped to the current UTC day only.
     """
     out = {
         "SAFE": {"n": 0, "pips": 0.0, "cold": False},
@@ -860,12 +869,13 @@ def grade_heat_map(side=None):
         return out
     sym_sql, sym_params = journal_symbol_clause()
     side = (side or "").upper() or None
+    today = _heat_today_sql()
     try:
         if side in ("BUY", "SELL"):
             df = JOURNAL.fetch_df(
                 f"SELECT grade, side, result_pts, opened_at FROM trades "
                 f"WHERE {sym_sql} AND outcome IS NOT NULL AND outcome <> 'open' "
-                f"AND grade IN ('SAFE','GUARANTEED') AND side=%s "
+                f"AND grade IN ('SAFE','GUARANTEED') AND side=%s {today}"
                 f"ORDER BY opened_at DESC LIMIT %s",
                 sym_params + (side, max(ADAPTIVE_GRADE_LOOKBACK * 4, 24)),
             )
@@ -873,7 +883,7 @@ def grade_heat_map(side=None):
             df = JOURNAL.fetch_df(
                 f"SELECT grade, result_pts, opened_at FROM trades "
                 f"WHERE {sym_sql} AND outcome IS NOT NULL AND outcome <> 'open' "
-                f"AND grade IN ('SAFE','GUARANTEED') "
+                f"AND grade IN ('SAFE','GUARANTEED') {today}"
                 f"ORDER BY opened_at DESC LIMIT %s",
                 sym_params + (max(ADAPTIVE_GRADE_LOOKBACK * 4, 24),),
             )
@@ -881,6 +891,8 @@ def grade_heat_map(side=None):
         return out
     if df is None or df.empty:
         return out
+    # Today-only: mark cold sooner (2 trades) so a real bleed still pauses mid-day.
+    min_n = 2 if (GOLD_V5 or GOLD_V4) else ADAPTIVE_GRADE_MIN_TRADES
     for grade in ("SAFE", "GUARANTEED"):
         part = df[df["grade"] == grade].head(ADAPTIVE_GRADE_LOOKBACK)
         if part.empty:
@@ -890,7 +902,7 @@ def grade_heat_map(side=None):
         out[grade] = {
             "n": n,
             "pips": pips,
-            "cold": n >= ADAPTIVE_GRADE_MIN_TRADES and pips <= ADAPTIVE_GRADE_BLEED_PIPS,
+            "cold": n >= min_n and pips <= ADAPTIVE_GRADE_BLEED_PIPS,
         }
     return out
 
@@ -969,10 +981,10 @@ def daily_loss_stop_hit():
 
 def adapt_grade_choice_v4(grade, side=None):
     """
-    Week study: streak-3 GUARANTEED is primary. SAFE (streak 2/4) only when
-    its rolling win rate beats or matches GUARANTEED — otherwise lean primary.
-    Goal rule: if a grade is bleeding (cold), skip it; if both cold and the
-    UTC day is already red, sit out — do not thaw-dig toward −150.
+    v5 structure-first:
+    - GUARANTEED (streak-3) always allowed — never sit the book out.
+    - SAFE (streak 2/4) allowed unless THIS UTC day's SAFE is cold.
+    - Prefer the hotter grade when one is clearly working today.
     """
     if not grade:
         return grade, None
@@ -982,75 +994,34 @@ def adapt_grade_choice_v4(grade, side=None):
     s_h = heat.get("SAFE") or {}
     g_cold = bool(g_h.get("cold"))
     s_cold = bool(s_h.get("cold"))
-    try:
-        day_pips, day_n, _ = today_closed_pip_pnl()
-    except Exception:
-        day_pips, day_n = 0.0, 0
-    # New UTC day with no closes yet — don't inherit yesterday's cold lock forever.
-    fresh_day = int(day_n or 0) == 0 and float(day_pips or 0) >= 0
-
-    # Both grades bleeding + day already red → flat (Dec 15: −60 then −110 dig).
-    if g_cold and s_cold and day_pips < 0:
-        return None, (
-            f"{side_tag}both grades cold · day {day_pips:+.0f} — sit out"
-        )
+    g_p = float(g_h.get("pips") or 0)
+    s_p = float(s_h.get("pips") or 0)
 
     if grade == "GUARANTEED":
-        if g_cold and not s_cold:
-            return None, (
-                f"{side_tag}GUARANTEED cold ({g_h.get('pips', 0):+.0f}) — lean SAFE"
-            )
-        if g_cold and s_cold:
-            # Day flat/green only — allow primary structure to thaw.
+        # Primary always fires. If SAFE is hot today and GUAR is cold, still take
+        # GUAR on streak-3 — structure edge; WR switch only gates SAFE.
+        if g_cold and not s_cold and s_p > g_p + 20:
             return grade, (
-                f"{side_tag}thaw GUAR primary (day {day_pips:+.0f})"
+                f"{side_tag}GUAR soft-cold ({g_p:+.0f}) but primary streak-3 kept · "
+                f"SAFE hot ({s_p:+.0f})"
             )
         return grade, None
 
     if grade != "SAFE":
         return grade, None
 
-    if s_cold and not g_cold and not fresh_day:
+    # SAFE cold today → wait for streak-3 primary.
+    if s_cold:
         return None, (
-            f"{side_tag}SAFE cold ({s_h.get('pips', 0):+.0f}) — lean GUARANTEED"
+            f"{side_tag}SAFE cold today ({s_p:+.0f}/{s_h.get('n') or 0}) — "
+            f"lean streak-3 GUARANTEED"
         )
-    if s_cold and not fresh_day:
-        return None, f"{side_tag}SAFE cold — skip"
-    # fresh_day + SAFE cold → fall through to WR switch (secondary can open the day)
-
-    wr_map = grade_winrate_map(side=side)
-    g = wr_map.get("GUARANTEED") or {}
-    s = wr_map.get("SAFE") or {}
-    g_n, s_n = int(g.get("n") or 0), int(s.get("n") or 0)
-    g_wr, s_wr = g.get("wr"), s.get("wr")
-    # Primary healthy → skip secondary.
-    if g_n >= GOLD_V4_WR_MIN_TRADES and g_wr is not None and g_wr >= 0.45:
+    # GUAR hot today → skip secondary, lean primary.
+    if not g_cold and g_h.get("n", 0) >= 2 and g_p >= 50:
         return None, (
-            f"{side_tag}SAFE off — GUARANTEED WR {g_wr:.0%} ({g_n}) leads · "
-            f"lean primary streak-3"
+            f"{side_tag}SAFE off — GUAR hot today ({g_p:+.0f}) · lean streak-3"
         )
-    # Secondary leads → take it only if SAFE WR is actually decent (not 20% > 12%).
-    if (
-        s_n >= GOLD_V4_WR_MIN_TRADES
-        and s_wr is not None
-        and s_wr >= 0.45
-        and (g_wr is None or s_wr >= g_wr)
-    ):
-        return grade, (
-            f"{side_tag}SAFE on — WR {s_wr:.0%} ({s_n}) ≥ GUAR "
-            f"{(g_wr if g_wr is not None else 0):.0%} · switched"
-        )
-    # Primary struggling or thin sample — allow secondary only above floor.
-    if (
-        (g_n < GOLD_V4_WR_MIN_TRADES or (g_wr is not None and g_wr < 0.40))
-        and (s_wr is None or s_wr >= 0.40)
-    ):
-        return grade, f"{side_tag}SAFE secondary (GUAR thin/weak)"
-    return None, (
-        f"{side_tag}SAFE skipped — wait for streak-3 primary "
-        f"(SAFE WR {(s_wr if s_wr is not None else 0):.0%} / "
-        f"GUAR {(g_wr if g_wr is not None else 0):.0%})"
-    )
+    return grade, f"{side_tag}SAFE secondary · structure"
 
 
 def adapt_grade_choice(grade, score=None, side=None, streak=None):
@@ -1134,7 +1105,7 @@ def adapt_grade_choice(grade, score=None, side=None, streak=None):
 
 
 def side_heat_map():
-    """Rolling closed-trade heat per BUY/SELL."""
+    """Rolling closed-trade heat per BUY/SELL. v5: current UTC day only."""
     out = {
         "BUY": {"n": 0, "pips": 0.0, "cold": False},
         "SELL": {"n": 0, "pips": 0.0, "cold": False},
@@ -1142,11 +1113,12 @@ def side_heat_map():
     if not ADAPTIVE_SIDE:
         return out
     sym_sql, sym_params = journal_symbol_clause()
+    today = _heat_today_sql()
     try:
         df = JOURNAL.fetch_df(
             f"SELECT side, result_pts, opened_at FROM trades "
             f"WHERE {sym_sql} AND outcome IS NOT NULL AND outcome <> 'open' "
-            f"AND side IN ('BUY','SELL') "
+            f"AND side IN ('BUY','SELL') {today}"
             f"ORDER BY opened_at DESC LIMIT %s",
             sym_params + (max(ADAPTIVE_SIDE_LOOKBACK * 3, 24),),
         )
@@ -1154,6 +1126,7 @@ def side_heat_map():
         return out
     if df is None or df.empty:
         return out
+    min_n = 2 if (GOLD_V5 or GOLD_V4) else ADAPTIVE_SIDE_MIN_TRADES
     for side in ("BUY", "SELL"):
         part = df[df["side"] == side].head(ADAPTIVE_SIDE_LOOKBACK)
         if part.empty:
@@ -1163,13 +1136,17 @@ def side_heat_map():
         out[side] = {
             "n": n,
             "pips": pips,
-            "cold": n >= ADAPTIVE_SIDE_MIN_TRADES and pips <= ADAPTIVE_SIDE_BLEED_PIPS,
+            "cold": n >= min_n and pips <= ADAPTIVE_SIDE_BLEED_PIPS,
         }
     return out
 
 
 def adapt_side_choice(side):
-    """Skip a cold side when the other side is not also cold. Returns (ok, note)."""
+    """
+    Skip a cold side when the other is hot.
+    Never hard-lock the book when BOTH are cold — prefer the less-cold side
+    (Dec 16 silence: yesterday bleed marked both cold → zero signals).
+    """
     if not side or not ADAPTIVE_SIDE or not is_gold():
         return True, None
     heat = side_heat_map()
@@ -1179,9 +1156,17 @@ def adapt_side_choice(side):
     other = "SELL" if side == "BUY" else "BUY"
     o = heat.get(other) or {}
     if o.get("cold"):
+        buy_p = float((heat.get("BUY") or {}).get("pips") or 0)
+        sell_p = float((heat.get("SELL") or {}).get("pips") or 0)
+        prefer = "SELL" if sell_p >= buy_p else "BUY"
+        if side == prefer:
+            return True, (
+                f"both sides soft-cold — allow {side} "
+                f"(BUY {buy_p:+.0f}/SELL {sell_p:+.0f})"
+            )
         return False, (
-            f"both sides cold (BUY {heat['BUY']['pips']:+.0f}/"
-            f"SELL {heat['SELL']['pips']:+.0f}) — skip"
+            f"both sides soft-cold — lean {prefer} "
+            f"(BUY {buy_p:+.0f}/SELL {sell_p:+.0f})"
         )
     return False, (
         f"{side} cold ({h['pips']:+.0f} pips/{h['n']}) — lean on {other}"
@@ -4955,12 +4940,12 @@ def main():
         day_pips, day_n, _ = today_closed_pip_pnl()
         if GOLD_V4:
             grade_line = (
-                f"Gold v4: PRIMARY streak={GOLD_V4_PRIMARY_STREAK} · "
-                f"SECONDARY {sorted(GOLD_V4_SECONDARY_STREAKS)} · "
-                f"skip hours {sorted(GOLD_V4_BAD_HOURS)}\n"
+                f"Gold v5 structure-first: streak {GOLD_V4_PRIMARY_STREAK}=GUAR · "
+                f"{sorted(GOLD_V4_SECONDARY_STREAKS)}=SAFE · "
+                f"heat=today only (no multi-day lockout)\n"
                 f"Book: SL {GOLD_SL_PIPS:.0f} / TP {GOLD_TP1_PIPS:.0f}-"
                 f"{GOLD_TP2_PIPS:.0f}-{GOLD_TP3_PIPS:.0f} (1:1:2:3)\n"
-                f"WR switch: lean grade with better recent win rate\n"
+                f"Primary always on · secondary unless cold today\n"
             )
         else:
             grade_line = (
