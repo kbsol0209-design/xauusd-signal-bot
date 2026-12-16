@@ -426,8 +426,9 @@ def gold_fixed_level_points():
 
 def gold_v4_structure_grade(streak, hour_utc, move):
     """
-    Week study (Dec 7–15): streak==3 + avoid weak hours = +1079 pips / 72% WR.
-    streak 2/4 = secondary. streak 1/5+ and bad hours = skip.
+    Week study (Dec 7–15): streak==3 primary. streak 2/4 = secondary.
+    Bad hours skip SECONDARY only — primary streak-3 still fires (Dec 16
+    hour-04 was blocking the exact GUAR thaw setup the day needed).
     """
     try:
         streak = int(streak or 0)
@@ -436,14 +437,14 @@ def gold_v4_structure_grade(streak, hour_utc, move):
         return None, "bad streak/hour"
     if float(move or 0) <= 0:
         return None, "no directional move"
-    if hour_utc in GOLD_V4_BAD_HOURS:
-        return None, f"hour {hour_utc:02d} UTC weak in week study"
     if streak == GOLD_V4_PRIMARY_STREAK:
         return "GUARANTEED", None
-    if streak in GOLD_V4_SECONDARY_STREAKS:
-        return "SAFE", None
     if streak >= 5:
         return None, "streak 5+ exhaustion (week study)"
+    if hour_utc in GOLD_V4_BAD_HOURS:
+        return None, f"hour {hour_utc:02d} UTC weak — secondary skipped"
+    if streak in GOLD_V4_SECONDARY_STREAKS:
+        return "SAFE", None
     return None, f"need streak {GOLD_V4_PRIMARY_STREAK} (or {sorted(GOLD_V4_SECONDARY_STREAKS)}) — have {streak}"
 
 
