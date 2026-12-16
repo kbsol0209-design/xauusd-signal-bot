@@ -1028,22 +1028,27 @@ def adapt_grade_choice_v4(grade, side=None):
             f"{side_tag}SAFE off — GUARANTEED WR {g_wr:.0%} ({g_n}) leads · "
             f"lean primary streak-3"
         )
-    # Secondary leads → take it (grade switch).
+    # Secondary leads → take it only if SAFE WR is actually decent (not 20% > 12%).
     if (
         s_n >= GOLD_V4_WR_MIN_TRADES
         and s_wr is not None
+        and s_wr >= 0.45
         and (g_wr is None or s_wr >= g_wr)
     ):
         return grade, (
             f"{side_tag}SAFE on — WR {s_wr:.0%} ({s_n}) ≥ GUAR "
             f"{(g_wr if g_wr is not None else 0):.0%} · switched"
         )
-    # Primary struggling or thin sample — allow secondary.
-    if g_n < GOLD_V4_WR_MIN_TRADES or (g_wr is not None and g_wr < 0.40):
+    # Primary struggling or thin sample — allow secondary only above floor.
+    if (
+        (g_n < GOLD_V4_WR_MIN_TRADES or (g_wr is not None and g_wr < 0.40))
+        and (s_wr is None or s_wr >= 0.40)
+    ):
         return grade, f"{side_tag}SAFE secondary (GUAR thin/weak)"
     return None, (
         f"{side_tag}SAFE skipped — wait for streak-3 primary "
-        f"(GUAR WR {(g_wr if g_wr is not None else 0):.0%})"
+        f"(SAFE WR {(s_wr if s_wr is not None else 0):.0%} / "
+        f"GUAR {(g_wr if g_wr is not None else 0):.0%})"
     )
 
 
