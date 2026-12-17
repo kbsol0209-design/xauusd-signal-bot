@@ -4168,7 +4168,7 @@ def _owner_day_tail(sym):
     try:
         day_pips, day_n, _ = today_closed_pip_pnl()
         need = max(0.0, DAILY_PIP_TARGET_MIN - day_pips)
-        if day_pips >= DAILY_PIP_TARGET_MAX:
+        if day_pips >= daily_pip_lock_threshold():
             return f"\nDay {day_pips:+.0f}p ({day_n}) · goal done"
         if day_pips >= DAILY_PIP_TARGET_MIN:
             return f"\nDay {day_pips:+.0f}p ({day_n}) · in band"
