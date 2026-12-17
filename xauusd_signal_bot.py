@@ -173,10 +173,13 @@ GOLD_SKIP_SAFE_GUARANTEED = os.getenv("GOLD_SKIP_SAFE_GUARANTEED", "0").strip() 
 # v5 = structure-first: heat is UTC-day only so yesterday's bleed can't silence today.
 GOLD_V4 = os.getenv("GOLD_V4", "1").strip() not in ("0", "false", "False", "no")
 GOLD_V5 = os.getenv("GOLD_V5", "1").strip() not in ("0", "false", "False", "no")
-# Dec 16–17 bleed: SAFE streak 2/4 was 5/6 losses. Default = streak-3 only.
+# Dec 16–17 bleed: SAFE streak 2/4 was 5/6 losses. Default = streak-3 only
+# until GUAR is already working today (goal: lean the hot grade).
 GOLD_V5_PRIMARY_ONLY = os.getenv("GOLD_V5_PRIMARY_ONLY", "1").strip() not in (
     "0", "false", "False", "no",
 )
+# Unlock SAFE (streak 2/4) only after today's GUARANTEED pips reach this.
+GOLD_V5_SAFE_UNLOCK_PIPS = float(os.getenv("GOLD_V5_SAFE_UNLOCK_PIPS", "50"))
 # Overnight Asia SAFE/GUAR farmed SL — flat 00–06 UTC.
 GOLD_V5_SKIP_ASIA = os.getenv("GOLD_V5_SKIP_ASIA", "1").strip() not in (
     "0", "false", "False", "no",
@@ -435,10 +438,20 @@ def gold_fixed_level_points():
     )
 
 
+def _today_grade_pips(grade):
+    """Closed pip total for grade on the current UTC day (0 if none)."""
+    try:
+        _p, _n, by = today_closed_pip_pnl()
+        return float((by or {}).get(grade) or 0.0)
+    except Exception:
+        return 0.0
+
+
 def gold_v4_structure_grade(streak, hour_utc, move):
     """
-    Week study: streak-3 primary. Dec 16–17: SAFE 2/4 was almost pure SL —
-    primary-only by default. Asia 00–06 flat. Weak hours block secondary.
+    Week study: streak-3 primary. SAFE 2/4 only after GUAR is already green
+    today (unlock at +50) — week sim +1000 / two 300-pip days, without the
+    Dec 16–17 SAFE-first bleed. Asia 00–06 flat.
     """
     try:
         streak = int(streak or 0)
@@ -452,15 +465,20 @@ def gold_v4_structure_grade(streak, hour_utc, move):
     if streak >= 5:
         return None, "streak 5+ exhaustion (week study)"
     if streak == GOLD_V4_PRIMARY_STREAK:
-        # Primary: still skip classic weak hours (not Asia — already gated).
         if hour_utc in GOLD_V4_BAD_HOURS:
             return None, f"hour {hour_utc:02d} UTC weak — primary skipped"
         return "GUARANTEED", None
-    if GOLD_V5_PRIMARY_ONLY:
-        return None, f"primary-only — need streak {GOLD_V4_PRIMARY_STREAK} (have {streak})"
-    if hour_utc in GOLD_V4_BAD_HOURS:
-        return None, f"hour {hour_utc:02d} UTC weak — secondary skipped"
     if streak in GOLD_V4_SECONDARY_STREAKS:
+        if hour_utc in GOLD_V4_BAD_HOURS:
+            return None, f"hour {hour_utc:02d} UTC weak — secondary skipped"
+        if GOLD_V5_PRIMARY_ONLY:
+            g_today = _today_grade_pips("GUARANTEED")
+            if g_today < GOLD_V5_SAFE_UNLOCK_PIPS:
+                return None, (
+                    f"SAFE locked — need GUAR ≥+{GOLD_V5_SAFE_UNLOCK_PIPS:.0f}p today "
+                    f"(have {g_today:+.0f})"
+                )
+            return "SAFE", None
         return "SAFE", None
     return None, f"need streak {GOLD_V4_PRIMARY_STREAK} (or {sorted(GOLD_V4_SECONDARY_STREAKS)}) — have {streak}"
 
@@ -4956,7 +4974,7 @@ def main():
         day_pips, day_n, _ = today_closed_pip_pnl()
         if GOLD_V4:
             sec = (
-                "PRIMARY ONLY (SAFE off)"
+                f"SAFE after GUAR ≥+{GOLD_V5_SAFE_UNLOCK_PIPS:.0f}p today"
                 if GOLD_V5_PRIMARY_ONLY
                 else f"SAFE streaks {sorted(GOLD_V4_SECONDARY_STREAKS)}"
             )
