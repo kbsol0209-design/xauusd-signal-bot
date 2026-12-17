@@ -2182,29 +2182,29 @@ def behind_daily_pip_floor():
 
 def want_hold_to_tp2(sig):
     """
-    When behind the 300 floor on the fixed book, park SL at BE after TP1
-    so a winner can bank TP2 (+100) instead of TP1_LOCK (+50).
-    Applies even if the day is red — catchup_allowed gates dig entries, not
-    how we manage a winner already on (needed to climb back toward 300).
+    When behind the 300 floor, park SL at BE after TP1 so a winner can bank TP2
+    instead of TP1_LOCK. Applies on red days too — catchup_allowed gates dig
+    entries, not how we manage a winner already on (needed to climb to 300–500).
     """
     if not sig or not DAILY_PIP_CATCHUP_HOLD_TP2:
         return False
     if not is_gold(sig.get("symbol")):
         return False
-    if not GOLD_FIXED_PIPS and not sig.get("catchup_hold_tp2"):
-        return False
     behind, _ = behind_daily_pip_floor()
     if not behind:
         return False
+    # Prefer the send-time flag; if missing (older signal / red-day path), still
+    # hold on GUARANTEED or streak≥2 SAFE — otherwise v3 winners die at TP1.
+    if sig.get("catchup_hold_tp2"):
+        return True
     grade = (sig.get("grade") or "").upper()
     if grade == "GUARANTEED":
         return True
-    # Unlocked SAFE (streak≥3 gate elsewhere) — still hold toward TP2 for the goal.
     try:
         st = int(sig.get("streak") or 0)
     except (TypeError, ValueError):
         st = 0
-    return st >= 2
+    return grade == "SAFE" and st >= 2
 
 
 def early_streak(closes, last_close, side):
@@ -4725,50 +4725,47 @@ def build_and_send_signal(state, a, reason, scan_id, preface=None):
         tp2_r = tp3_r = None
         catchup_note = None
         behind, pips_now = behind_daily_pip_floor()
-        # v4 fixed book stays 50/100/150 — no catch-up R stretch.
-        if (
-            not GOLD_FIXED_PIPS
-            and behind
-            and catchup_allowed()
-            and side in ("BUY", "SELL")
-        ):
+        # Behind 300: always try hold→TP2 on quality setups (even if day is red).
+        # catchup_allowed() only gates oversized R-stretch / dig entries — not winner
+        # management. Under v3 restore, requiring green-day here left winners at TP1
+        # after one SL and blocked the climb back to 300–500.
+        if behind and side in ("BUY", "SELL") and DAILY_PIP_CATCHUP_HOLD_TP2:
             sheat = side_heat_map()
+            side_ok = not (sheat.get(side) or {}).get("cold")
+            try:
+                st_i = int(a.get("streak") or 0)
+            except (TypeError, ValueError):
+                st_i = 0
             strong = _goal_keep_quality_ok(
                 score=a.get("gold_score"), streak=a.get("streak")
             )
+            if side_ok and (grade == "GUARANTEED" or st_i >= 2):
+                catchup_hold_tp2 = True
+            # Stretch TP R only while day still non-negative (don't widen while digging).
             if (
-                not (sheat.get(side) or {}).get("cold")
+                not GOLD_FIXED_PIPS
+                and catchup_allowed()
+                and side_ok
                 and (grade == "GUARANTEED" or strong)
             ):
                 tp2_r = DAILY_PIP_CATCHUP_TP2_R
                 tp3_r = DAILY_PIP_CATCHUP_TP3_R
-                catchup_hold_tp2 = DAILY_PIP_CATCHUP_HOLD_TP2
-                hold = " · hold→TP2 (BE after TP1)" if catchup_hold_tp2 else ""
+            hold = " · hold→TP2 (BE after TP1)" if catchup_hold_tp2 else ""
+            if GOLD_FIXED_PIPS:
+                catchup_note = (
+                    f"behind goal {pips_now:+.0f}/{DAILY_PIP_TARGET_MIN:.0f} · "
+                    f"fixed book −{GOLD_SL_PIPS:.0f}/+{GOLD_TP1_PIPS:.0f}/"
+                    f"+{GOLD_TP2_PIPS:.0f}/+{GOLD_TP3_PIPS:.0f}{hold}"
+                )
+            elif tp2_r is not None:
                 catchup_note = (
                     f"catch-up TP R×{tp2_r:.1f}/×{tp3_r:.1f}{hold} "
                     f"(behind {pips_now:+.0f}/{DAILY_PIP_TARGET_MIN:.0f})"
                 )
-        elif GOLD_FIXED_PIPS and behind:
-            # Keep fixed 50/100/150 distances, but hold→TP2 so winners bank +100 toward 300.
-            # Do not require catchup_allowed() — red days still need TP2 banks to recover.
-            if side in ("BUY", "SELL") and DAILY_PIP_CATCHUP_HOLD_TP2:
-                sheat = side_heat_map()
-                side_ok = not (sheat.get(side) or {}).get("cold")
-                if grade == "GUARANTEED" and side_ok:
-                    catchup_hold_tp2 = True
-                elif grade == "SAFE" and side_ok:
-                    try:
-                        st_i = int(a.get("streak") or 0)
-                    except (TypeError, ValueError):
-                        st_i = 0
-                    if st_i >= 2:
-                        catchup_hold_tp2 = True
-            hold = " · hold→TP2 (BE after TP1)" if catchup_hold_tp2 else ""
-            catchup_note = (
-                f"behind goal {pips_now:+.0f}/{DAILY_PIP_TARGET_MIN:.0f} · "
-                f"fixed book −{GOLD_SL_PIPS:.0f}/+{GOLD_TP1_PIPS:.0f}/"
-                f"+{GOLD_TP2_PIPS:.0f}/+{GOLD_TP3_PIPS:.0f}{hold}"
-            )
+            elif hold:
+                catchup_note = (
+                    f"behind goal {pips_now:+.0f}/{DAILY_PIP_TARGET_MIN:.0f}{hold}"
+                )
         tp1, tp2, tp3 = gold_tp_points(
             level_pts["sl_points"], tp_src, tp2_r=tp2_r, tp3_r=tp3_r
         )
