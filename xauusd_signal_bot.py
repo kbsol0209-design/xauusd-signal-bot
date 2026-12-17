@@ -892,10 +892,12 @@ def today_closed_pip_pnl():
 
 
 def _heat_today_sql():
-    """v5: only today's UTC closes count as heat — stops multi-day lockouts."""
-    if GOLD_V5 or GOLD_V4:
-        return "AND opened_at >= date_trunc('day', now() AT TIME ZONE 'UTC') "
-    return ""
+    """Only today's UTC closes count as heat — stops multi-day lockouts.
+
+    Kept on for restored v3 too: Dec 17 multi-day cold made SAFE always skip
+    and only rare GUAR thaw fire, which fights the 300–500 daily goal.
+    """
+    return "AND opened_at >= date_trunc('day', now() AT TIME ZONE 'UTC') "
 
 
 def grade_heat_map(side=None):
@@ -936,7 +938,8 @@ def grade_heat_map(side=None):
     if df is None or df.empty:
         return out
     # Today-only: mark cold sooner (2 trades) so a real bleed still pauses mid-day.
-    min_n = 2 if (GOLD_V5 or GOLD_V4) else ADAPTIVE_GRADE_MIN_TRADES
+    # Today-only: 2 losing closes is enough to mark cold for the rest of the day.
+    min_n = 2
     for grade in ("SAFE", "GUARANTEED"):
         part = df[df["grade"] == grade].head(ADAPTIVE_GRADE_LOOKBACK)
         if part.empty:
@@ -1170,7 +1173,7 @@ def side_heat_map():
         return out
     if df is None or df.empty:
         return out
-    min_n = 2 if (GOLD_V5 or GOLD_V4) else ADAPTIVE_SIDE_MIN_TRADES
+    min_n = 2
     for side in ("BUY", "SELL"):
         part = df[df["side"] == side].head(ADAPTIVE_SIDE_LOOKBACK)
         if part.empty:
