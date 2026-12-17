@@ -196,6 +196,9 @@ GOLD_TP3_PIPS = float(os.getenv("GOLD_TP3_PIPS", "150"))
 GOLD_V4_BAD_HOURS = {
     int(x) for x in os.getenv("GOLD_V4_BAD_HOURS", "13,20,23").split(",") if x.strip().isdigit()
 }
+# Railway may still have old 1,4,7,8,… — never ban London 07–08 under v5 Asia gate.
+if GOLD_V5_SKIP_ASIA:
+    GOLD_V4_BAD_HOURS = {h for h in GOLD_V4_BAD_HOURS if h not in (7, 8)}
 # Primary = streak 3 (GUARANTEED). Secondary = streak 2/4 (SAFE) only if WR allows.
 GOLD_V4_PRIMARY_STREAK = int(os.getenv("GOLD_V4_PRIMARY_STREAK", "3"))
 GOLD_V4_SECONDARY_STREAKS = {
