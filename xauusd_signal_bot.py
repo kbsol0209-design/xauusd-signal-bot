@@ -173,6 +173,14 @@ GOLD_SKIP_SAFE_GUARANTEED = os.getenv("GOLD_SKIP_SAFE_GUARANTEED", "0").strip() 
 # v5 = structure-first: heat is UTC-day only so yesterday's bleed can't silence today.
 GOLD_V4 = os.getenv("GOLD_V4", "1").strip() not in ("0", "false", "False", "no")
 GOLD_V5 = os.getenv("GOLD_V5", "1").strip() not in ("0", "false", "False", "no")
+# Dec 16–17 bleed: SAFE streak 2/4 was 5/6 losses. Default = streak-3 only.
+GOLD_V5_PRIMARY_ONLY = os.getenv("GOLD_V5_PRIMARY_ONLY", "1").strip() not in (
+    "0", "false", "False", "no",
+)
+# Overnight Asia SAFE/GUAR farmed SL — flat 00–06 UTC.
+GOLD_V5_SKIP_ASIA = os.getenv("GOLD_V5_SKIP_ASIA", "1").strip() not in (
+    "0", "false", "False", "no",
+)
 GOLD_FIXED_PIPS = os.getenv("GOLD_FIXED_PIPS", "1" if GOLD_V4 else "0").strip() not in (
     "0", "false", "False", "no",
 )
@@ -281,13 +289,15 @@ DAILY_PIP_CATCHUP_ABORT_BELOW = float(os.getenv("DAILY_PIP_CATCHUP_ABORT_BELOW",
 # Floor at 3R even if Railway still has DAILY_PIP_LOSS_STOP=-50 from the dig era.
 _loss_raw = os.getenv("DAILY_PIP_LOSS_STOP")
 if _loss_raw is None or str(_loss_raw).strip() == "":
-    DAILY_PIP_LOSS_STOP = -150.0 if GOLD_V4 else -50.0
+    DAILY_PIP_LOSS_STOP = -100.0 if GOLD_V4 else -50.0
 else:
     DAILY_PIP_LOSS_STOP = float(_loss_raw)
 if GOLD_V4 and GOLD_FIXED_PIPS:
-    _min_stop = -3.0 * GOLD_SL_PIPS  # 3R
-    if DAILY_PIP_LOSS_STOP > _min_stop:
-        DAILY_PIP_LOSS_STOP = _min_stop
+    # 2R (−100): three −50 SLs to −150 dug Dec 16–17. Never allow a deeper stop.
+    _cap = -2.0 * GOLD_SL_PIPS
+    if DAILY_PIP_LOSS_STOP < _cap:
+        DAILY_PIP_LOSS_STOP = _cap
+
 # Both-cold thaw: skip Asia (00–06 UTC) — overnight SELL GUAR farmed SL today.
 GOLD_THAW_SKIP_ASIA = os.getenv("GOLD_THAW_SKIP_ASIA", "1").strip() not in (
     "0", "false", "False", "no",
@@ -427,9 +437,8 @@ def gold_fixed_level_points():
 
 def gold_v4_structure_grade(streak, hour_utc, move):
     """
-    Week study (Dec 7–15): streak==3 primary. streak 2/4 = secondary.
-    Bad hours skip SECONDARY only — primary streak-3 still fires (Dec 16
-    hour-04 was blocking the exact GUAR thaw setup the day needed).
+    Week study: streak-3 primary. Dec 16–17: SAFE 2/4 was almost pure SL —
+    primary-only by default. Asia 00–06 flat. Weak hours block secondary.
     """
     try:
         streak = int(streak or 0)
@@ -438,10 +447,17 @@ def gold_v4_structure_grade(streak, hour_utc, move):
         return None, "bad streak/hour"
     if float(move or 0) <= 0:
         return None, "no directional move"
-    if streak == GOLD_V4_PRIMARY_STREAK:
-        return "GUARANTEED", None
+    if GOLD_V5_SKIP_ASIA and 0 <= hour_utc <= 6:
+        return None, f"Asia {hour_utc:02d} UTC off (overnight bleed)"
     if streak >= 5:
         return None, "streak 5+ exhaustion (week study)"
+    if streak == GOLD_V4_PRIMARY_STREAK:
+        # Primary: still skip classic weak hours (not Asia — already gated).
+        if hour_utc in GOLD_V4_BAD_HOURS:
+            return None, f"hour {hour_utc:02d} UTC weak — primary skipped"
+        return "GUARANTEED", None
+    if GOLD_V5_PRIMARY_ONLY:
+        return None, f"primary-only — need streak {GOLD_V4_PRIMARY_STREAK} (have {streak})"
     if hour_utc in GOLD_V4_BAD_HOURS:
         return None, f"hour {hour_utc:02d} UTC weak — secondary skipped"
     if streak in GOLD_V4_SECONDARY_STREAKS:
@@ -4939,13 +4955,17 @@ def main():
     if is_gold() and DAILY_PIP_GOAL:
         day_pips, day_n, _ = today_closed_pip_pnl()
         if GOLD_V4:
+            sec = (
+                "PRIMARY ONLY (SAFE off)"
+                if GOLD_V5_PRIMARY_ONLY
+                else f"SAFE streaks {sorted(GOLD_V4_SECONDARY_STREAKS)}"
+            )
+            asia = " · Asia 00-06 off" if GOLD_V5_SKIP_ASIA else ""
             grade_line = (
-                f"Gold v5 structure-first: streak {GOLD_V4_PRIMARY_STREAK}=GUAR · "
-                f"{sorted(GOLD_V4_SECONDARY_STREAKS)}=SAFE · "
-                f"heat=today only (no multi-day lockout)\n"
+                f"Gold v5: streak {GOLD_V4_PRIMARY_STREAK}=GUAR · {sec}{asia}\n"
                 f"Book: SL {GOLD_SL_PIPS:.0f} / TP {GOLD_TP1_PIPS:.0f}-"
-                f"{GOLD_TP2_PIPS:.0f}-{GOLD_TP3_PIPS:.0f} (1:1:2:3)\n"
-                f"Primary always on · secondary unless cold today\n"
+                f"{GOLD_TP2_PIPS:.0f}-{GOLD_TP3_PIPS:.0f} · "
+                f"loss stop {DAILY_PIP_LOSS_STOP:.0f}\n"
             )
         else:
             grade_line = (
