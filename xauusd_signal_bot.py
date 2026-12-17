@@ -236,11 +236,19 @@ if GOLD_RESTORE_V3:
     GOLD_MIN_STREAK = 2
     GOLD_MID_SCORE_MIN_STREAK = 3
     GOLD_SEND_RISKY = False
-# Overnight SAFE (00–06 UTC) dug Dec 16–17 to −150 before London — skip SAFE
-# in Asia; GUARANTEED (score≥4) can still fire. Protects the 300–500 day budget.
+# Overnight dig (00–06 UTC) spent the day budget before London. Replay: Asia ALL
+# off + SAFE streak≥3 locks Dec 10 at +319; Asia SAFE-only still loss-stopped.
+GOLD_SKIP_ASIA_ALL = os.getenv(
+    "GOLD_SKIP_ASIA_ALL", "1" if GOLD_RESTORE_V3 else "0"
+).strip() not in ("0", "false", "False", "no")
+# Legacy: SAFE-only Asia skip (ignored when GOLD_SKIP_ASIA_ALL is on).
 GOLD_SKIP_ASIA_SAFE = os.getenv(
     "GOLD_SKIP_ASIA_SAFE", "1" if GOLD_RESTORE_V3 else "0"
 ).strip() not in ("0", "false", "False", "no")
+# Weak streak-2 SAFE bled the climb; SAFE needs streak≥3 toward 300–500.
+GOLD_SAFE_MIN_STREAK = int(
+    os.getenv("GOLD_SAFE_MIN_STREAK", "3" if GOLD_RESTORE_V3 else "2")
+)
 # Keep GUARANTEED label for top tier. Set 1 to flatten all to SAFE.
 GOLD_GUARANTEED_AS_SAFE = os.getenv("GOLD_GUARANTEED_AS_SAFE", "0").strip() not in (
     "0", "false", "False", "no",
@@ -1136,7 +1144,12 @@ def adapt_grade_choice(grade, score=None, side=None, streak=None):
     except (TypeError, ValueError):
         score = None
     if other not in cold:
-        if grade == "GUARANTEED" and score is not None and score >= GOLD_SCORE_SAFE:
+        if (
+            grade == "GUARANTEED"
+            and score is not None
+            and score >= GOLD_SCORE_SAFE
+            and st_i >= GOLD_SAFE_MIN_STREAK
+        ):
             return "SAFE", (
                 f"{side_tag}GUARANTEED cold ({heat['GUARANTEED']['pips']:+.0f} pips/"
                 f"{heat['GUARANTEED']['n']}) → SAFE"
@@ -2596,9 +2609,26 @@ def analyze(last_close, pred, last_candle):
         else:
             grade = None
             skip_reason = f"gold score {score:+d} too low"
-        # Asia SAFE dig: Dec 17 three SAFE SLs before 03 UTC → loss stop, no London.
+        # SAFE streak-2 bled Dec 10–17; require stronger streak for SAFE label.
         if (
             grade == "SAFE"
+            and streak < GOLD_SAFE_MIN_STREAK
+        ):
+            grade = None
+            skip_reason = (
+                f"SAFE needs streak {GOLD_SAFE_MIN_STREAK}+ "
+                f"(have {streak}) — lean stronger / GUARANTEED for 300"
+            )
+        # Asia session: skip all gold entries 00–06 UTC (protect day for London).
+        if grade and GOLD_SKIP_ASIA_ALL and 0 <= int(hour_utc) <= 6:
+            grade = None
+            skip_reason = (
+                f"Asia session skipped (hour {hour_utc:02d} UTC) — "
+                f"protect 300 day for London"
+            )
+        elif (
+            grade == "SAFE"
+            and not GOLD_SKIP_ASIA_ALL
             and GOLD_SKIP_ASIA_SAFE
             and 0 <= int(hour_utc) <= 6
         ):
@@ -5057,9 +5087,14 @@ def main():
                 f"loss stop {DAILY_PIP_LOSS_STOP:.0f}\n"
             )
         else:
-            asia = " · Asia SAFE off" if GOLD_SKIP_ASIA_SAFE else ""
+            asia = (
+                " · Asia ALL off"
+                if GOLD_SKIP_ASIA_ALL
+                else (" · Asia SAFE off" if GOLD_SKIP_ASIA_SAFE else "")
+            )
             grade_line = (
-                f"Gold v3 RESTORED: score SAFE≥{GOLD_SCORE_SAFE} · "
+                f"Gold v3 RESTORED: score SAFE≥{GOLD_SCORE_SAFE} "
+                f"(st≥{GOLD_SAFE_MIN_STREAK}) · "
                 f"GUAR≥{GOLD_SCORE_GUARANTEED} · streak≥{GOLD_MIN_STREAK}"
                 f"{asia}\n"
                 f"Fixed-pip v4/v5 OFF · loss stop {DAILY_PIP_LOSS_STOP:.0f}\n"
