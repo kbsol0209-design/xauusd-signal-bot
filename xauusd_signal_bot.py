@@ -228,6 +228,19 @@ GOLD_MID_SCORE_MIN_STREAK = int(os.getenv("GOLD_MID_SCORE_MIN_STREAK", "3"))
 GOLD_SEND_RISKY = os.getenv("GOLD_SEND_RISKY", "0").strip() not in (
     "0", "false", "False", "no",
 )
+# Railway may still have GOLD_SCORE_GUARANTEED=3 from the dig era — that labeled
+# score+3 streak-2 as GUARANTEED and farmed Asia SAFE into the daily loss stop.
+if GOLD_RESTORE_V3:
+    GOLD_SCORE_GUARANTEED = 4
+    GOLD_SCORE_SAFE = 2
+    GOLD_MIN_STREAK = 2
+    GOLD_MID_SCORE_MIN_STREAK = 3
+    GOLD_SEND_RISKY = False
+# Overnight SAFE (00–06 UTC) dug Dec 16–17 to −150 before London — skip SAFE
+# in Asia; GUARANTEED (score≥4) can still fire. Protects the 300–500 day budget.
+GOLD_SKIP_ASIA_SAFE = os.getenv(
+    "GOLD_SKIP_ASIA_SAFE", "1" if GOLD_RESTORE_V3 else "0"
+).strip() not in ("0", "false", "False", "no")
 # Keep GUARANTEED label for top tier. Set 1 to flatten all to SAFE.
 GOLD_GUARANTEED_AS_SAFE = os.getenv("GOLD_GUARANTEED_AS_SAFE", "0").strip() not in (
     "0", "false", "False", "no",
@@ -684,8 +697,10 @@ def gold_setup_score(
     sl25_on = GOLD_SCORE_SL25_BONUS
     if not sl25_on and DAILY_PIP_CATCHUP_SL25_BONUS:
         try:
+            # Only while catch-up is still allowed (day not red). Behind+red used
+            # to inflate weak setups to fake GUARANTEED while digging.
             behind, _ = behind_daily_pip_floor()
-            sl25_on = behind
+            sl25_on = bool(behind) and catchup_allowed()
         except Exception:
             sl25_on = False
     if sl25_on and sl_pips is not None and float(sl_pips) <= 25:
@@ -709,7 +724,7 @@ def gold_setup_score(
         ):
             try:
                 behind, _ = behind_daily_pip_floor()
-                waive = behind
+                waive = bool(behind) and catchup_allowed()
             except Exception:
                 waive = False
         if waive:
@@ -2547,6 +2562,17 @@ def analyze(last_close, pred, last_candle):
         else:
             grade = None
             skip_reason = f"gold score {score:+d} too low"
+        # Asia SAFE dig: Dec 17 three SAFE SLs before 03 UTC → loss stop, no London.
+        if (
+            grade == "SAFE"
+            and GOLD_SKIP_ASIA_SAFE
+            and 0 <= int(hour_utc) <= 6
+        ):
+            grade = None
+            skip_reason = (
+                f"Asia SAFE skipped (hour {hour_utc:02d} UTC) — "
+                f"lean GUARANTEED / London for 300"
+            )
     elif is_gold():
         if GOLD_CORE_MIN <= agree <= GOLD_CORE_MAX:
             gold_band = "core"  # 75–90%: push every setup
@@ -4998,9 +5024,11 @@ def main():
                 f"loss stop {DAILY_PIP_LOSS_STOP:.0f}\n"
             )
         else:
+            asia = " · Asia SAFE off" if GOLD_SKIP_ASIA_SAFE else ""
             grade_line = (
                 f"Gold v3 RESTORED: score SAFE≥{GOLD_SCORE_SAFE} · "
-                f"GUAR≥{GOLD_SCORE_GUARANTEED} · streak≥{GOLD_MIN_STREAK}\n"
+                f"GUAR≥{GOLD_SCORE_GUARANTEED} · streak≥{GOLD_MIN_STREAK}"
+                f"{asia}\n"
                 f"Fixed-pip v4/v5 OFF · loss stop {DAILY_PIP_LOSS_STOP:.0f}\n"
             )
         goal_line = (
