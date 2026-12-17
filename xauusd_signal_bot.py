@@ -293,6 +293,10 @@ ADAPTIVE_SIDE = os.getenv("ADAPTIVE_SIDE", "1").strip() not in (
 ADAPTIVE_SIDE_LOOKBACK = int(os.getenv("ADAPTIVE_SIDE_LOOKBACK", "8"))
 ADAPTIVE_SIDE_MIN_TRADES = int(os.getenv("ADAPTIVE_SIDE_MIN_TRADES", "4"))
 ADAPTIVE_SIDE_BLEED_PIPS = float(os.getenv("ADAPTIVE_SIDE_BLEED_PIPS", "-80"))
+# Faster side lean under restore (match grade cold at −40 / 2 trades) so the
+# working BUY/SELL can carry the day toward 300–500.
+if GOLD_RESTORE_V3 and ADAPTIVE_SIDE_BLEED_PIPS < -40:
+    ADAPTIVE_SIDE_BLEED_PIPS = -40.0
 # Hot-side "keep for goal" still needs quality — weak streak2/score2 SELL just SL'd fast.
 GOLD_GOAL_KEEP_MIN_STREAK = int(os.getenv("GOLD_GOAL_KEEP_MIN_STREAK", "3"))
 GOLD_GOAL_KEEP_MIN_SCORE = int(os.getenv("GOLD_GOAL_KEEP_MIN_SCORE", "3"))
@@ -703,9 +707,15 @@ def gold_setup_score(
     if rr is not None and float(rr) > 2.01:
         score += 1
         parts.append("rr>2 +1")
+    # Dead-zone forecast penalty. Waive on streak≥3 — that path locks 300-pip
+    # days in replay; the −1 was turning bare st3 into score+1 skips.
     if end_pips is not None and 15 < float(end_pips) < 40:
-        score -= 1
-        parts.append("endp15-40 -1")
+        st_for_endp = int(streak or 0)
+        if st_for_endp >= 3:
+            parts.append("endp15-40 waived (st3+)")
+        else:
+            score -= 1
+            parts.append("endp15-40 -1")
     if GOLD_SCORE_ASIA_BONUS and hour_utc is not None and 0 <= int(hour_utc) <= 5:
         score += 1
         parts.append("asia00-05 +1")
