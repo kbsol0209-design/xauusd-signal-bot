@@ -169,24 +169,31 @@ GOLD_MARK_SAFE_GUARANTEED = os.getenv("GOLD_MARK_SAFE_GUARANTEED", "1").strip() 
 GOLD_SKIP_SAFE_GUARANTEED = os.getenv("GOLD_SKIP_SAFE_GUARANTEED", "0").strip() not in (
     "0", "false", "False", "no",
 )
-# Gold v4/v5 (week study Dec 7–15): fixed 50/100/150 TPs, SL 50, streak-3 primary.
-# v5 = structure-first: heat is UTC-day only so yesterday's bleed can't silence today.
-GOLD_V4 = os.getenv("GOLD_V4", "1").strip() not in ("0", "false", "False", "no")
-GOLD_V5 = os.getenv("GOLD_V5", "1").strip() not in ("0", "false", "False", "no")
-# Dec 16–17 bleed: SAFE streak 2/4 was 5/6 losses. Default = streak-3 only
-# until GUAR is already working today (goal: lean the hot grade).
-GOLD_V5_PRIMARY_ONLY = os.getenv("GOLD_V5_PRIMARY_ONLY", "1").strip() not in (
+# --- Grading restore (Dec 17): v4/v5 silenced the bot / bled SAFE.
+# Default back to gold v3 score grading (SAFE≥2, GUAR≥4, streak≥2).
+# GOLD_RESTORE_V3=1 wins even if Railway still has GOLD_V4=1.
+GOLD_RESTORE_V3 = os.getenv("GOLD_RESTORE_V3", "1").strip() not in (
     "0", "false", "False", "no",
 )
-# Unlock SAFE (streak 2/4) only after today's GUARANTEED pips reach this.
+GOLD_V4 = os.getenv("GOLD_V4", "0").strip() not in ("0", "false", "False", "no")
+GOLD_V5 = os.getenv("GOLD_V5", "0").strip() not in ("0", "false", "False", "no")
+GOLD_V5_PRIMARY_ONLY = os.getenv("GOLD_V5_PRIMARY_ONLY", "0").strip() not in (
+    "0", "false", "False", "no",
+)
 GOLD_V5_SAFE_UNLOCK_PIPS = float(os.getenv("GOLD_V5_SAFE_UNLOCK_PIPS", "50"))
-# Overnight Asia SAFE/GUAR farmed SL — flat 00–06 UTC.
-GOLD_V5_SKIP_ASIA = os.getenv("GOLD_V5_SKIP_ASIA", "1").strip() not in (
+GOLD_V5_SKIP_ASIA = os.getenv("GOLD_V5_SKIP_ASIA", "0").strip() not in (
     "0", "false", "False", "no",
 )
-GOLD_FIXED_PIPS = os.getenv("GOLD_FIXED_PIPS", "1" if GOLD_V4 else "0").strip() not in (
+if GOLD_RESTORE_V3:
+    GOLD_V4 = False
+    GOLD_V5 = False
+    GOLD_V5_PRIMARY_ONLY = False
+    GOLD_V5_SKIP_ASIA = False
+GOLD_FIXED_PIPS = os.getenv("GOLD_FIXED_PIPS", "0").strip() not in (
     "0", "false", "False", "no",
 )
+if GOLD_RESTORE_V3:
+    GOLD_FIXED_PIPS = False
 GOLD_SL_PIPS = float(os.getenv("GOLD_SL_PIPS", "50"))
 GOLD_TP1_PIPS = float(os.getenv("GOLD_TP1_PIPS", "50"))
 GOLD_TP2_PIPS = float(os.getenv("GOLD_TP2_PIPS", "100"))
@@ -206,21 +213,18 @@ GOLD_V4_SECONDARY_STREAKS = {
 }
 GOLD_V4_WR_LOOKBACK = int(os.getenv("GOLD_V4_WR_LOOKBACK", "8"))
 GOLD_V4_WR_MIN_TRADES = int(os.getenv("GOLD_V4_WR_MIN_TRADES", "4"))
-# Gold v3 score grading. 0 = old agree-band rules. Ignored when GOLD_V4=1.
-# Dec 11 bleed: streak≤1 / score1 / Asia+SL bonuses over-graded junk → tighten.
-GOLD_SCORE_GRADING = os.getenv("GOLD_SCORE_GRADING", "0" if GOLD_V4 else "1").strip() not in (
+# Gold v3 score grading (restored default).
+GOLD_SCORE_GRADING = os.getenv("GOLD_SCORE_GRADING", "1").strip() not in (
     "0", "false", "False", "no",
 )
-# v3 tiers: GUARANTEED ≥4 (score3 bled) · SAFE ≥2 · RISKY ≥0 (off).
+if GOLD_RESTORE_V3:
+    GOLD_SCORE_GRADING = True
+# v3 tiers: GUARANTEED ≥4 · SAFE ≥2 · RISKY off.
 GOLD_SCORE_GUARANTEED = int(os.getenv("GOLD_SCORE_GUARANTEED", "4"))
 GOLD_SCORE_SAFE = int(os.getenv("GOLD_SCORE_SAFE", "2"))
 GOLD_SCORE_RISKY = int(os.getenv("GOLD_SCORE_RISKY", "0"))
-# Hard gate: never send gold without this early streak (streak 1 was −$54 post-v3).
 GOLD_MIN_STREAK = int(os.getenv("GOLD_MIN_STREAK", "2"))
-# Mid-band score (between SAFE and GUAR) needs a stronger streak or it is skipped.
-# Journal: score3 ≈ −390 pips recently; streak3+ was the only soft rescue.
 GOLD_MID_SCORE_MIN_STREAK = int(os.getenv("GOLD_MID_SCORE_MIN_STREAK", "3"))
-# RISKY withheld unless turned on.
 GOLD_SEND_RISKY = os.getenv("GOLD_SEND_RISKY", "0").strip() not in (
     "0", "false", "False", "no",
 )
@@ -296,11 +300,13 @@ DAILY_PIP_CATCHUP_ABORT_BELOW = float(os.getenv("DAILY_PIP_CATCHUP_ABORT_BELOW",
 # Floor at 3R even if Railway still has DAILY_PIP_LOSS_STOP=-50 from the dig era.
 _loss_raw = os.getenv("DAILY_PIP_LOSS_STOP")
 if _loss_raw is None or str(_loss_raw).strip() == "":
-    DAILY_PIP_LOSS_STOP = -100.0 if GOLD_V4 else -50.0
+    DAILY_PIP_LOSS_STOP = -100.0
 else:
     DAILY_PIP_LOSS_STOP = float(_loss_raw)
+# Restored v3: don't inherit a v4 latch deeper than -100 from Railway env.
+if GOLD_RESTORE_V3 and DAILY_PIP_LOSS_STOP < -100.0:
+    DAILY_PIP_LOSS_STOP = -100.0
 if GOLD_V4 and GOLD_FIXED_PIPS:
-    # 2R (−100): three −50 SLs to −150 dug Dec 16–17. Never allow a deeper stop.
     _cap = -2.0 * GOLD_SL_PIPS
     if DAILY_PIP_LOSS_STOP < _cap:
         DAILY_PIP_LOSS_STOP = _cap
@@ -1267,8 +1273,9 @@ def daily_pip_goal_block(analysis):
         and side in ("BUY", "SELL")
     ):
         behind, pips_now = behind_daily_pip_floor()
-        # v4: only tighten when digging out of a hole, not all session until 300.
-        catchup_hole = behind and (pips_now < 0 if GOLD_V4 else True)
+        # Only tighten when the day is already RED — not merely "below 300" at +0
+        # (that filter silenced streak-2 all morning under v4/v5).
+        catchup_hole = behind and pips_now < 0
         if catchup_hole:
             sheat = side_heat_map()
             if not (sheat.get(side) or {}).get("cold"):
@@ -4989,8 +4996,9 @@ def main():
             )
         else:
             grade_line = (
-                f"Grading: SAFE≥{GOLD_SCORE_SAFE} · GUAR≥{GOLD_SCORE_GUARANTEED} · "
-                f"streak≥{GOLD_MIN_STREAK}\n"
+                f"Gold v3 RESTORED: score SAFE≥{GOLD_SCORE_SAFE} · "
+                f"GUAR≥{GOLD_SCORE_GUARANTEED} · streak≥{GOLD_MIN_STREAK}\n"
+                f"Fixed-pip v4/v5 OFF · loss stop {DAILY_PIP_LOSS_STOP:.0f}\n"
             )
         goal_line = (
             f"Daily pip goal: {DAILY_PIP_TARGET_MIN:.0f}–{DAILY_PIP_TARGET_MAX:.0f} "
