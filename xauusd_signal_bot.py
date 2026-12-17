@@ -2155,7 +2155,8 @@ def want_hold_to_tp2(sig):
     """
     When behind the 300 floor on the fixed book, park SL at BE after TP1
     so a winner can bank TP2 (+100) instead of TP1_LOCK (+50).
-    Applies live even if the trade was opened without the flag.
+    Applies even if the day is red — catchup_allowed gates dig entries, not
+    how we manage a winner already on (needed to climb back toward 300).
     """
     if not sig or not DAILY_PIP_CATCHUP_HOLD_TP2:
         return False
@@ -2166,17 +2167,15 @@ def want_hold_to_tp2(sig):
     behind, _ = behind_daily_pip_floor()
     if not behind:
         return False
-    if not catchup_allowed():
-        return False
     grade = (sig.get("grade") or "").upper()
     if grade == "GUARANTEED":
         return True
-    # Strong SAFE only.
+    # Unlocked SAFE (streak≥3 gate elsewhere) — still hold toward TP2 for the goal.
     try:
         st = int(sig.get("streak") or 0)
     except (TypeError, ValueError):
         st = 0
-    return st >= GOLD_GOAL_KEEP_MIN_STREAK
+    return st >= 2
 
 
 def early_streak(closes, last_close, side):
@@ -4711,20 +4710,19 @@ def build_and_send_signal(state, a, reason, scan_id, preface=None):
                 )
         elif GOLD_FIXED_PIPS and behind:
             # Keep fixed 50/100/150 distances, but hold→TP2 so winners bank +100 toward 300.
-            if (
-                catchup_allowed()
-                and side in ("BUY", "SELL")
-                and DAILY_PIP_CATCHUP_HOLD_TP2
-            ):
+            # Do not require catchup_allowed() — red days still need TP2 banks to recover.
+            if side in ("BUY", "SELL") and DAILY_PIP_CATCHUP_HOLD_TP2:
                 sheat = side_heat_map()
-                strong = _goal_keep_quality_ok(
-                    score=a.get("gold_score"), streak=a.get("streak")
-                )
-                if (
-                    not (sheat.get(side) or {}).get("cold")
-                    and (grade == "GUARANTEED" or strong)
-                ):
+                side_ok = not (sheat.get(side) or {}).get("cold")
+                if grade == "GUARANTEED" and side_ok:
                     catchup_hold_tp2 = True
+                elif grade == "SAFE" and side_ok:
+                    try:
+                        st_i = int(a.get("streak") or 0)
+                    except (TypeError, ValueError):
+                        st_i = 0
+                    if st_i >= 2:
+                        catchup_hold_tp2 = True
             hold = " · hold→TP2 (BE after TP1)" if catchup_hold_tp2 else ""
             catchup_note = (
                 f"behind goal {pips_now:+.0f}/{DAILY_PIP_TARGET_MIN:.0f} · "
