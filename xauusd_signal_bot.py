@@ -191,9 +191,10 @@ GOLD_SL_PIPS = float(os.getenv("GOLD_SL_PIPS", "50"))
 GOLD_TP1_PIPS = float(os.getenv("GOLD_TP1_PIPS", "50"))
 GOLD_TP2_PIPS = float(os.getenv("GOLD_TP2_PIPS", "100"))
 GOLD_TP3_PIPS = float(os.getenv("GOLD_TP3_PIPS", "150"))
-# Hours that lost on gold over the study week (UTC).
+# Weak hours (UTC). Default drops 7–8 so London open (10:00–12:00 UTC+3) can
+# fire after Asia 00–06 — those hours were silencing the morning session.
 GOLD_V4_BAD_HOURS = {
-    int(x) for x in os.getenv("GOLD_V4_BAD_HOURS", "1,4,7,8,13,20,23").split(",") if x.strip().isdigit()
+    int(x) for x in os.getenv("GOLD_V4_BAD_HOURS", "13,20,23").split(",") if x.strip().isdigit()
 }
 # Primary = streak 3 (GUARANTEED). Secondary = streak 2/4 (SAFE) only if WR allows.
 GOLD_V4_PRIMARY_STREAK = int(os.getenv("GOLD_V4_PRIMARY_STREAK", "3"))
