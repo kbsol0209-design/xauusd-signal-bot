@@ -1121,19 +1121,15 @@ def adapt_grade_choice(grade, score=None, side=None, streak=None):
                 f"{side_tag}SAFE cold ({heat['SAFE']['pips']:+.0f} pips/"
                 f"{heat['SAFE']['n']}) → GUARANTEED"
             )
-        # Behind + day still green: promote strong SAFE → GUAR only if GUAR not cold.
-        if (
-            grade == "SAFE"
-            and catchup_allowed()
-            and _goal_keep_quality_ok(score=score, streak=streak)
-        ):
-            behind, _pips = behind_daily_pip_floor()
-            if behind:
-                return "GUARANTEED", (
-                    f"{side_tag}SAFE cold ({heat['SAFE']['pips']:+.0f}/"
-                    f"{heat['SAFE']['n']}) → GUARANTEED catch-up strong "
-                    f"(score{score:+d}/st{streak})"
-                )
+        # SAFE bleeding → lean strong streak on GUARANTEED (the working path).
+        # Do not require catchup_allowed(): red days still need the hot grade to
+        # climb toward 300–500; score≥4 already covered above.
+        if grade == "SAFE" and _goal_keep_quality_ok(score=score, streak=streak):
+            return "GUARANTEED", (
+                f"{side_tag}SAFE cold ({heat['SAFE']['pips']:+.0f}/"
+                f"{heat['SAFE']['n']}) → GUARANTEED lean strong "
+                f"(score{score:+d}/st{streak})"
+            )
     else:
         # Both grades cold — strict thaw only (else tomorrow is a permanent lockout).
         # Native GUAR + streak≥3 + score≥GUAR. No SAFE, no catch-up promote.
