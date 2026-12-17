@@ -230,10 +230,11 @@ GOLD_SEND_RISKY = os.getenv("GOLD_SEND_RISKY", "0").strip() not in (
 )
 # Railway may still have GOLD_SCORE_GUARANTEED=3 from the dig era — that labeled
 # score+3 streak-2 as GUARANTEED and farmed Asia SAFE into the daily loss stop.
+# Streak≥3 for ALL grades: score-path replay locks Dec 7 (+324) and Dec 10 (+337).
 if GOLD_RESTORE_V3:
     GOLD_SCORE_GUARANTEED = 4
     GOLD_SCORE_SAFE = 2
-    GOLD_MIN_STREAK = 2
+    GOLD_MIN_STREAK = 3
     GOLD_MID_SCORE_MIN_STREAK = 3
     GOLD_SEND_RISKY = False
 # Overnight dig (00–06 UTC) spent the day budget before London. Replay: Asia ALL
