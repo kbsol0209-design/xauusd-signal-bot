@@ -264,6 +264,12 @@ DAILY_PIP_GOAL = os.getenv("DAILY_PIP_GOAL", "1").strip() not in (
 )
 DAILY_PIP_TARGET_MIN = float(os.getenv("DAILY_PIP_TARGET_MIN", "300"))
 DAILY_PIP_TARGET_MAX = float(os.getenv("DAILY_PIP_TARGET_MAX", "500"))
+# Dec 10 hit +310 then kept trading and bled to +147. Lock new entries once
+# the day is in the 300–500 zone (at MIN) so the goal stays banked. Set 0 to
+# keep hunting until MAX (500).
+DAILY_PIP_LOCK_AT_MIN = os.getenv(
+    "DAILY_PIP_LOCK_AT_MIN", "1" if GOLD_RESTORE_V3 else "0"
+).strip() not in ("0", "false", "False", "no")
 # If one grade is bleeding, skip it / switch to the other when score allows.
 ADAPTIVE_GRADE = os.getenv("ADAPTIVE_GRADE", "1").strip() not in (
     "0", "false", "False", "no",
@@ -1088,8 +1094,8 @@ def adapt_grade_choice_v4(grade, side=None):
 
 def adapt_grade_choice(grade, score=None, side=None, streak=None):
     """
-    If this side's grade is cold, switch to the other when score allows;
-    otherwise skip. Heat is per-side so hot SELL SAFE survives BUY SAFE bleed.
+    Prefer the grade that is working today; if one is bleeding, switch/skip.
+    Heat is per-side so hot SELL SAFE survives BUY SAFE bleed.
     Never keep a cold grade for the pip goal — that dug Dec 14–15 deeper.
     """
     if not grade or not ADAPTIVE_GRADE or not is_gold():
@@ -1098,6 +1104,30 @@ def adapt_grade_choice(grade, score=None, side=None, streak=None):
         return adapt_grade_choice_v4(grade, side=side)
     heat = grade_heat_map(side=side)
     cold = {g for g, h in heat.items() if h.get("cold")}
+    try:
+        st_i = int(streak) if streak is not None else 0
+    except (TypeError, ValueError):
+        st_i = 0
+    side_tag = f"{side} " if side else ""
+    g_h = heat.get("GUARANTEED") or {}
+    s_h = heat.get("SAFE") or {}
+    g_p = float(g_h.get("pips") or 0)
+    s_p = float(s_h.get("pips") or 0)
+    # Prefer working grade while climbing to 300: if GUAR is paying today,
+    # skip weak streak-2 SAFE (Dec 10 secondary SAFE gave back the lead).
+    if (not cold or grade not in cold) and grade == "SAFE":
+        if (
+            st_i < GOLD_GOAL_KEEP_MIN_STREAK
+            and not g_h.get("cold")
+            and int(g_h.get("n") or 0) >= 1
+            and g_p >= 40
+            and g_p > s_p + 20
+        ):
+            return None, (
+                f"{side_tag}SAFE st{st_i} off — GUAR working today "
+                f"({g_p:+.0f}) · lean streak≥{GOLD_GOAL_KEEP_MIN_STREAK}"
+            )
+        return grade, None
     if not cold or grade not in cold:
         return grade, None
     other = "SAFE" if grade == "GUARANTEED" else "GUARANTEED"
@@ -1105,7 +1135,6 @@ def adapt_grade_choice(grade, score=None, side=None, streak=None):
         score = int(score) if score is not None else None
     except (TypeError, ValueError):
         score = None
-    side_tag = f"{side} " if side else ""
     if other not in cold:
         if grade == "GUARANTEED" and score is not None and score >= GOLD_SCORE_SAFE:
             return "SAFE", (
@@ -1231,12 +1260,19 @@ def adapt_side_choice(side):
     )
 
 
+def daily_pip_lock_threshold():
+    """Pip level that pauses new gold entries (MIN lock or hunt to MAX)."""
+    if DAILY_PIP_LOCK_AT_MIN:
+        return DAILY_PIP_TARGET_MIN
+    return DAILY_PIP_TARGET_MAX
+
+
 def daily_pip_goal_hit():
-    """True when today's closed pips already at/above the max target."""
+    """True when today's closed pips already locked the daily target."""
     if not DAILY_PIP_GOAL or not is_gold():
         return False
     pips, _, _ = today_closed_pip_pnl()
-    return pips >= DAILY_PIP_TARGET_MAX
+    return pips >= daily_pip_lock_threshold()
 
 
 def daily_pip_goal_block(analysis):
@@ -1260,11 +1296,13 @@ def daily_pip_goal_block(analysis):
         return "; ".join(notes)
     if DAILY_PIP_GOAL:
         day_pips, n, _ = today_closed_pip_pnl()
-        if day_pips >= DAILY_PIP_TARGET_MAX and analysis.get("grade"):
+        lock_at = daily_pip_lock_threshold()
+        if day_pips >= lock_at and analysis.get("grade"):
             analysis["grade"] = None
             analysis["skip_reason"] = (
-                f"daily goal hit {day_pips:+.0f} pips "
-                f"(target {DAILY_PIP_TARGET_MIN:.0f}–{DAILY_PIP_TARGET_MAX:.0f})"
+                f"daily goal locked {day_pips:+.0f} pips "
+                f"(target {DAILY_PIP_TARGET_MIN:.0f}–{DAILY_PIP_TARGET_MAX:.0f}"
+                f"{' · lock@min' if DAILY_PIP_LOCK_AT_MIN else ''})"
             )
             notes.append(analysis["skip_reason"])
             return "; ".join(notes)
@@ -3955,10 +3993,12 @@ def owner_signal_message(sig):
         try:
             day_pips, day_n, _ = today_closed_pip_pnl()
             need = max(0.0, DAILY_PIP_TARGET_MIN - day_pips)
-            if day_pips >= DAILY_PIP_TARGET_MAX:
+            lock_at = daily_pip_lock_threshold()
+            if day_pips >= lock_at:
                 day_line = (
                     f"Day {day_pips:+.0f}p ({day_n}) · DONE "
-                    f"(≥{DAILY_PIP_TARGET_MAX:.0f})\n"
+                    f"(≥{lock_at:.0f}"
+                    f"{' lock@min' if DAILY_PIP_LOCK_AT_MIN else ''})\n"
                 )
             elif day_pips >= DAILY_PIP_TARGET_MIN:
                 day_line = (
@@ -5024,9 +5064,14 @@ def main():
                 f"{asia}\n"
                 f"Fixed-pip v4/v5 OFF · loss stop {DAILY_PIP_LOSS_STOP:.0f}\n"
             )
+        lock_note = (
+            f" · lock@{DAILY_PIP_TARGET_MIN:.0f}"
+            if DAILY_PIP_LOCK_AT_MIN
+            else f" · hunt to {DAILY_PIP_TARGET_MAX:.0f}"
+        )
         goal_line = (
-            f"Daily pip goal: {DAILY_PIP_TARGET_MIN:.0f}–{DAILY_PIP_TARGET_MAX:.0f} "
-            f"(today {day_pips:+.0f} / {day_n})\n"
+            f"Daily pip goal: {DAILY_PIP_TARGET_MIN:.0f}–{DAILY_PIP_TARGET_MAX:.0f}"
+            f"{lock_note} (today {day_pips:+.0f} / {day_n})\n"
             f"{grade_line}"
             f"Adaptive side {'ON' if ADAPTIVE_SIDE else 'OFF'} · "
             f"loss stop {DAILY_PIP_LOSS_STOP:.0f}\n"
