@@ -1153,11 +1153,13 @@ def adapt_grade_choice(grade, score=None, side=None, streak=None):
     other_h = heat.get(other_grade) or {}
     this_p = float(this_h.get("pips") or 0)
     other_p = float(other_h.get("pips") or 0)
-    # Prefer working grade: if this grade is red today and the other is paying
-    # (≥40), skip the bleeder. Symmetric SAFE↔GUAR (Dec 18 SAFE +105 / GUAR −21).
+    # Prefer working grade: skip a grade that has actually lost today while the
+    # other is paying (≥40). Unused (n=0, pips=0) is not red — treating it as
+    # red skipped Dec 10 GUAR st3 +140/+69 after SAFE was +129 and blocked 300.
     if (
         (not cold or grade not in cold)
-        and this_p <= 0
+        and int(this_h.get("n") or 0) >= 1
+        and this_p < 0
         and int(other_h.get("n") or 0) >= 1
         and other_p >= 40
         and not other_h.get("cold")
