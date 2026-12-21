@@ -250,6 +250,15 @@ GOLD_SKIP_ASIA_SAFE = os.getenv(
 GOLD_SAFE_MIN_STREAK = int(
     os.getenv("GOLD_SAFE_MIN_STREAK", "3" if GOLD_RESTORE_V3 else "2")
 )
+# Streak 5+ exhaustion: Dec 18/20 SAFE st5 still SL'd. Cap sends at 4.
+GOLD_MAX_STREAK = int(os.getenv("GOLD_MAX_STREAK", "4" if GOLD_RESTORE_V3 else "99"))
+# Late NY 22–23 UTC chopped Dec 20 (two SLs into the close).
+GOLD_SKIP_LATE = os.getenv(
+    "GOLD_SKIP_LATE", "1" if GOLD_RESTORE_V3 else "0"
+).strip() not in ("0", "false", "False", "no")
+if GOLD_RESTORE_V3:
+    GOLD_MAX_STREAK = 4
+    GOLD_SKIP_LATE = True
 # Keep GUARANTEED label for top tier. Set 1 to flatten all to SAFE.
 GOLD_GUARANTEED_AS_SAFE = os.getenv("GOLD_GUARANTEED_AS_SAFE", "0").strip() not in (
     "0", "false", "False", "no",
@@ -1114,14 +1123,17 @@ def adapt_grade_choice_v4(grade, side=None):
 def adapt_grade_choice(grade, score=None, side=None, streak=None):
     """
     Prefer the grade that is working today; if one is bleeding, switch/skip.
-    Heat is per-side so hot SELL SAFE survives BUY SAFE bleed.
+    Uses book-wide heat for cold/prefer (Dec 21 GUAR bled across BUY+SELL while
+    per-side heat never marked it cold). Per-side still noted in the tag.
     Never keep a cold grade for the pip goal — that dug Dec 14–15 deeper.
     """
     if not grade or not ADAPTIVE_GRADE or not is_gold():
         return grade, None
     if GOLD_V4:
         return adapt_grade_choice_v4(grade, side=side)
-    heat = grade_heat_map(side=side)
+    # Book-wide: a grade bleeding on both sides must pause even if this side's
+    # slice is still mild (Dec 21 GUAR −71 across sides).
+    heat = grade_heat_map(side=None)
     cold = {g for g, h in heat.items() if h.get("cold")}
     try:
         st_i = int(streak) if streak is not None else 0
@@ -1132,6 +1144,24 @@ def adapt_grade_choice(grade, score=None, side=None, streak=None):
     s_h = heat.get("SAFE") or {}
     g_p = float(g_h.get("pips") or 0)
     s_p = float(s_h.get("pips") or 0)
+    other_grade = "SAFE" if grade == "GUARANTEED" else "GUARANTEED"
+    this_h = heat.get(grade) or {}
+    other_h = heat.get(other_grade) or {}
+    this_p = float(this_h.get("pips") or 0)
+    other_p = float(other_h.get("pips") or 0)
+    # Prefer working grade: if this grade is red today and the other is paying
+    # (≥40), skip the bleeder. Symmetric SAFE↔GUAR (Dec 18 SAFE +105 / GUAR −21).
+    if (
+        (not cold or grade not in cold)
+        and this_p <= 0
+        and int(other_h.get("n") or 0) >= 1
+        and other_p >= 40
+        and not other_h.get("cold")
+    ):
+        return None, (
+            f"{side_tag}{grade} red ({this_p:+.0f}) — lean {other_grade} "
+            f"working today ({other_p:+.0f})"
+        )
     # Prefer working grade while climbing to 300: if GUAR is paying today,
     # skip weak streak-2 SAFE (Dec 10 secondary SAFE gave back the lead).
     if (not cold or grade not in cold) and grade == "SAFE":
@@ -1184,29 +1214,11 @@ def adapt_grade_choice(grade, score=None, side=None, streak=None):
                 f"(score{score:+d}/st{streak})"
             )
     else:
-        # Both grades cold — strict thaw only (else tomorrow is a permanent lockout).
-        # Native GUAR + streak≥3 + score≥GUAR. No SAFE, no catch-up promote.
-        # Skip Asia hours — Dec 15 overnight SELL GUAR was mostly −20 SL.
-        hour_utc = int(pd.Timestamp.now(tz="UTC").hour)
-        if GOLD_THAW_SKIP_ASIA and 0 <= hour_utc <= 6:
-            return None, (
-                f"{side_tag}both grades cold — no Asia thaw "
-                f"(hour {hour_utc:02d} UTC)"
-            )
-        if (
-            grade == "GUARANTEED"
-            and score is not None
-            and score >= GOLD_SCORE_GUARANTEED
-            and _goal_keep_quality_ok(score=score, streak=streak)
-        ):
-            return grade, (
-                f"{side_tag}both grades cold (SAFE {heat['SAFE']['pips']:+.0f}/"
-                f"GUAR {heat['GUARANTEED']['pips']:+.0f}) — thaw GUAR strong "
-                f"(score{score:+d}/st{streak})"
-            )
+        # Both grades cold today — sit out. Today-only heat resets tomorrow;
+        # thaw GUAR kept digging Dec 21 after both grades were red.
         return None, (
             f"{side_tag}both grades cold (SAFE {heat['SAFE']['pips']:+.0f}/"
-            f"GUAR {heat['GUARANTEED']['pips']:+.0f}) — skip"
+            f"GUAR {heat['GUARANTEED']['pips']:+.0f}) — skip rest of day"
         )
     # Cold grade, can't switch — SKIP. No more "keep for pip goal" (made it worse).
     return None, (
@@ -1255,8 +1267,8 @@ def side_heat_map():
 def adapt_side_choice(side):
     """
     Skip a cold side when the other is hot.
-    Never hard-lock the book when BOTH are cold — prefer the less-cold side
-    (Dec 16 silence: yesterday bleed marked both cold → zero signals).
+    If BOTH sides are cold today, sit out — allowing the less-cold loser
+    dug Dec 21 after BUY and SELL were both ~−50. Heat is today-only.
     """
     if not side or not ADAPTIVE_SIDE or not is_gold():
         return True, None
@@ -1267,16 +1279,12 @@ def adapt_side_choice(side):
     other = "SELL" if side == "BUY" else "BUY"
     o = heat.get(other) or {}
     if o.get("cold"):
+        # Today-only heat: if BOTH sides bled, sit out. Allowing the less-cold
+        # loser is what sent Dec 21's 11:05 SELL GUAR after BUY+SELL were ~−50.
         buy_p = float((heat.get("BUY") or {}).get("pips") or 0)
         sell_p = float((heat.get("SELL") or {}).get("pips") or 0)
-        prefer = "SELL" if sell_p >= buy_p else "BUY"
-        if side == prefer:
-            return True, (
-                f"both sides soft-cold — allow {side} "
-                f"(BUY {buy_p:+.0f}/SELL {sell_p:+.0f})"
-            )
         return False, (
-            f"both sides soft-cold — lean {prefer} "
+            f"both sides cold — sit out "
             f"(BUY {buy_p:+.0f}/SELL {sell_p:+.0f})"
         )
     return False, (
@@ -1403,6 +1411,18 @@ def daily_pip_goal_block(analysis):
                     )
                     notes.append(analysis["skip_reason"])
                     return "; ".join(notes)
+    # Always-on side+grade SL brake (not only green-day catch-up). Dec 18/21
+    # SELL GUAR kept firing after two SL/BE on that combo; replay +31.8 vs −79.
+    if analysis.get("grade") and side in ("BUY", "SELL"):
+        brake, n_sl = consecutive_sl_brake(side, analysis.get("grade"))
+        if brake:
+            g_pause = analysis.get("grade")
+            analysis["grade"] = None
+            analysis["skip_reason"] = (
+                f"{side} {g_pause} last {n_sl} closes were SL/BE — pause that combo"
+            )
+            notes.append(analysis["skip_reason"])
+            return "; ".join(notes)
     if ADAPTIVE_GRADE and analysis.get("grade"):
         new_g, note = adapt_grade_choice(
             analysis.get("grade"),
@@ -2600,6 +2620,11 @@ def analyze(last_close, pred, last_candle):
             skip_reason = (
                 f"gold needs streak {GOLD_MIN_STREAK}+ (have {streak})"
             )
+        elif GOLD_MAX_STREAK > 0 and streak > GOLD_MAX_STREAK:
+            grade = None
+            skip_reason = (
+                f"gold streak {streak} exhausted (max {GOLD_MAX_STREAK})"
+            )
         elif score >= GOLD_SCORE_GUARANTEED:
             grade = "SAFE" if GOLD_GUARANTEED_AS_SAFE else "GUARANTEED"
         elif (
@@ -2636,6 +2661,12 @@ def analyze(last_close, pred, last_candle):
             skip_reason = (
                 f"Asia session skipped (hour {hour_utc:02d} UTC) — "
                 f"protect 300 day for London"
+            )
+        elif grade and GOLD_SKIP_LATE and int(hour_utc) >= 22:
+            grade = None
+            skip_reason = (
+                f"late session skipped (hour {hour_utc:02d} UTC) — "
+                f"protect 300 day from NY close chop"
             )
         elif (
             grade == "SAFE"
@@ -5103,11 +5134,12 @@ def main():
                 if GOLD_SKIP_ASIA_ALL
                 else (" · Asia SAFE off" if GOLD_SKIP_ASIA_SAFE else "")
             )
+            late = " · late 22–23 off" if GOLD_SKIP_LATE else ""
             grade_line = (
                 f"Gold v3 RESTORED: score SAFE≥{GOLD_SCORE_SAFE} "
-                f"(st≥{GOLD_SAFE_MIN_STREAK}) · "
-                f"GUAR≥{GOLD_SCORE_GUARANTEED} · streak≥{GOLD_MIN_STREAK}"
-                f"{asia}\n"
+                f"(st {GOLD_MIN_STREAK}–{GOLD_MAX_STREAK}) · "
+                f"GUAR≥{GOLD_SCORE_GUARANTEED}"
+                f"{asia}{late}\n"
                 f"Fixed-pip v4/v5 OFF · loss stop {DAILY_PIP_LOSS_STOP:.0f}\n"
             )
         lock_note = (
