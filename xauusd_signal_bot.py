@@ -2809,8 +2809,19 @@ def lock_sl_price(t, anchor_price):
     margin = (LOCK_USD_MARGIN / per) if per > 0 else LOCK_USD_MARGIN
     anchor = float(anchor_price)
     if t.get("side") == "BUY":
-        return anchor - margin
-    return anchor + margin
+        locked = anchor - margin
+    else:
+        locked = anchor + margin
+    # Gold TP1 is often ~$2–3. A $3 buffer then parks SL past entry, so a
+    # pullback that used to scratch BE never tags the lock and can sit until
+    # expire. After TP1, never leave the stop worse than entry.
+    if is_gold(sym):
+        entry = float(t["entry"])
+        if t.get("side") == "BUY":
+            locked = max(locked, entry)
+        else:
+            locked = min(locked, entry)
+    return locked
 
 
 def _apply_bar(t, hi, lo, ct, events, lock_time):
@@ -2830,7 +2841,10 @@ def _apply_bar(t, hi, lo, ct, events, lock_time):
         events.append("TP1")
         if MOVE_SL_TO_TP1_AFTER_TP1 and not t.get("sl_locked"):
             # Catch-up / behind-goal: BE after TP1 so runners can still reach TP2 (+100).
-            if t.get("catchup_hold_tp2") or want_hold_to_tp2(t):
+            hold_tp2 = DAILY_PIP_CATCHUP_HOLD_TP2 and (
+                t.get("catchup_hold_tp2") or want_hold_to_tp2(t)
+            )
+            if hold_tp2:
                 t["catchup_hold_tp2"] = True
                 t["sl"] = float(t["entry"])
                 t["catchup_be"] = True
@@ -4709,9 +4723,17 @@ def step(state):
                 )
                 if closed_at.get("ok") and closed_at.get("price"):
                     mark = float(closed_at["price"])
-            send_event_alert(sig, "EXPIRED", mark)
-            JOURNAL.trade_event(sig.get("id"), "EXPIRED", mark)
-            sig.update(status="closed", exit_reason="EXPIRED", exit=float(mark))
+            # Once TP1/TP2 is tagged the stop is locked — expire must bank that
+            # lock, not mark-to-market back through the scratched runner.
+            if sig.get("tp2_hit"):
+                lock_ev, lock_px = "TP2_LOCK", float(sig["tp2"])
+            elif sig.get("tp1_hit"):
+                lock_ev, lock_px = "TP1_LOCK", float(sig["tp1"])
+            else:
+                lock_ev, lock_px = "EXPIRED", float(mark)
+            send_event_alert(sig, lock_ev, lock_px)
+            JOURNAL.trade_event(sig.get("id"), lock_ev, lock_px)
+            sig.update(status="closed", exit_reason=lock_ev, exit=lock_px)
         if sig["status"] == "closed":
             outcome = "EXPIRED" if sig.get("exit_reason") == "EXPIRED" else outcome_of(sig)
             exit_px = float(sig["exit"])
