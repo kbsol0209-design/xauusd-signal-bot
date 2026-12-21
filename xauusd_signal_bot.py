@@ -357,10 +357,13 @@ GOLD_THAW_SKIP_ASIA = os.getenv("GOLD_THAW_SKIP_ASIA", "1").strip() not in (
     "0", "false", "False", "no",
 )
 # Catch-up runners: after TP1, park SL at entry (BE) instead of TP1 so price can reach TP2.
-# Today's SELL TP1_LOCK left ~50 pips on the table vs TP2.
+# Restore week: 4 TP1 hits reversed to BE and never reached TP2 (~135 pips left).
+# TP2 winners ran TP1→TP2 without needing BE room. Lock TP1 after TP1 under restore.
 DAILY_PIP_CATCHUP_HOLD_TP2 = os.getenv("DAILY_PIP_CATCHUP_HOLD_TP2", "1").strip() not in (
     "0", "false", "False", "no",
 )
+if GOLD_RESTORE_V3:
+    DAILY_PIP_CATCHUP_HOLD_TP2 = False
 # After TP1/TP2, park SL this many account-$ away from the TP (not told to channel).
 LOCK_USD_MARGIN = float(os.getenv("LOCK_USD_MARGIN", "3"))
 # Last-candle confirm gate. Stats showed candle-blocked SAFE setups were winners —
@@ -1025,11 +1028,12 @@ def consecutive_sl_brake(side, grade):
     if n <= 0 or not side or not grade:
         return False, 0
     sym_sql, sym_params = journal_symbol_clause()
+    today = _heat_today_sql()
     try:
         df = JOURNAL.fetch_df(
             f"SELECT outcome, opened_at FROM trades "
             f"WHERE {sym_sql} AND side=%s AND grade=%s "
-            f"AND outcome IS NOT NULL AND outcome <> 'open' "
+            f"AND outcome IS NOT NULL AND outcome <> 'open' {today}"
             f"ORDER BY opened_at DESC LIMIT %s",
             sym_params + (side, grade, n),
         )
@@ -2260,9 +2264,9 @@ def behind_daily_pip_floor():
 
 def want_hold_to_tp2(sig):
     """
-    When behind the 300 floor, park SL at BE after TP1 so a winner can bank TP2
-    instead of TP1_LOCK. Applies on red days too — catchup_allowed gates dig
-    entries, not how we manage a winner already on (needed to climb to 300–500).
+    Optional: park SL at BE after TP1 so a runner can reach TP2.
+    Restore pins this off — lock TP1 after TP1. Restore-week BEs hit TP1 then
+    reversed to entry and never reached TP2 (~135 pips scratched).
     """
     if not sig or not DAILY_PIP_CATCHUP_HOLD_TP2:
         return False
