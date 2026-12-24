@@ -22,6 +22,7 @@ import logging
 import os
 import random
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 
@@ -125,6 +126,10 @@ PRED_LEN_M1 = int(os.getenv("PRED_LEN_M1", "20"))
 PRED_LEN_GOLD_M5 = int(os.getenv("PRED_LEN_GOLD_M5", "5"))
 PRED_LEN = PRED_LEN_M5 if SIGNAL_TF_MIN == 5 else PRED_LEN_M1
 SAMPLE_COUNT = int(os.getenv("SAMPLE_COUNT", "5"))
+# Railway CPU can stall Kronos; keep the loop alive so an open gold trade
+# still gets TP/SL checks. 0 disables the guard.
+FORECAST_TIMEOUT_SECONDS = float(os.getenv("FORECAST_TIMEOUT_SECONDS", "180"))
+_FORECAST_BUSY = False
 # Default chart when you /btc /eth /gold (override later with /m1 or /m5).
 DEFAULT_TF = {"gold": 5, "xau": 5, "xauusd": 5, "btc": 1, "btcusd": 1, "eth": 5, "ethusd": 5}
 MIN_MOVE_POINTS = int(os.getenv("MIN_MOVE_POINTS", str(SL_POINTS)))
@@ -2349,6 +2354,40 @@ def forecast(df):
         verbose=False,
     )
     return float(closed["close"].iloc[-1]), pred, x_timestamp.iloc[-1], closed.iloc[-1]
+
+
+def forecast_guarded(df):
+    """
+    Run Kronos with a timeout so a slow Railway forecast cannot freeze TP/SL watch.
+    A timed-out worker is left to finish; the next scan waits until it is idle.
+    """
+    global _FORECAST_BUSY
+    if FORECAST_TIMEOUT_SECONDS <= 0:
+        return forecast(df)
+    if _FORECAST_BUSY:
+        raise RuntimeError("Kronos forecast still running — watching the open trade")
+    box = {}
+
+    def _run():
+        global _FORECAST_BUSY
+        try:
+            box["ok"] = forecast(df)
+        except Exception as exc:
+            box["err"] = exc
+        finally:
+            _FORECAST_BUSY = False
+
+    _FORECAST_BUSY = True
+    worker = threading.Thread(target=_run, daemon=True)
+    worker.start()
+    worker.join(FORECAST_TIMEOUT_SECONDS)
+    if worker.is_alive():
+        raise RuntimeError(
+            f"Kronos forecast timed out after {FORECAST_TIMEOUT_SECONDS:.0f}s"
+        )
+    if "err" in box:
+        raise box["err"]
+    return box["ok"]
 
 
 def forecast_batch(windows):
@@ -4833,7 +4872,9 @@ def step(state):
         log.debug("news poll failed: %s", news_exc)
     ensure_mt5()
     market_open = sync_market_status(state)
-    resolve_shadow_scans(state)
+    # Shadow settlement can wait; an open gold trade cannot.
+    if not state.get("active"):
+        resolve_shadow_scans(state)
 
     sig = state.get("active")
     if sig:
@@ -5245,7 +5286,7 @@ def scan(state, allow_entry, allow_reverse=False):
         return
 
     try:
-        last_close, pred, candle_time, last_candle = forecast(df)
+        last_close, pred, candle_time, last_candle = forecast_guarded(df)
     except RuntimeError as exc:
         # Yahoo M1 short history used to spam ERROR every 15s — wait quietly.
         log.warning("scan paused: %s", exc)
