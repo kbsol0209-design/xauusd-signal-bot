@@ -198,6 +198,26 @@ GOLD_SL_PIPS = float(os.getenv("GOLD_SL_PIPS", "50"))
 GOLD_TP1_PIPS = float(os.getenv("GOLD_TP1_PIPS", "50"))
 GOLD_TP2_PIPS = float(os.getenv("GOLD_TP2_PIPS", "100"))
 GOLD_TP3_PIPS = float(os.getenv("GOLD_TP3_PIPS", "150"))
+# V6 (Dec 24): streak 3–4 + agree 90%+ on the $5 / $5 / $10 / $15 book.
+# Journal: streak 3–4 is the only large green slice (+823 / 106). V6 wins over restore.
+GOLD_GRADE_V6 = os.getenv("GOLD_GRADE_V6", "1").strip() not in (
+    "0", "false", "False", "no",
+)
+GOLD_V6_MIN_AGREE = float(os.getenv("GOLD_V6_MIN_AGREE", "0.90"))
+if GOLD_GRADE_V6:
+    GOLD_V4 = False
+    GOLD_V5 = False
+    GOLD_FIXED_PIPS = True
+    GOLD_SL_PIPS = 50.0
+    GOLD_TP1_PIPS = 50.0
+    GOLD_TP2_PIPS = 100.0
+    GOLD_TP3_PIPS = 150.0
+    GOLD_MIN_STREAK = 3
+    GOLD_SAFE_MIN_STREAK = 3
+    GOLD_MAX_STREAK = 4
+    GOLD_SKIP_ASIA_ALL = True
+    GOLD_SKIP_LATE = True
+    GOLD_SEND_RISKY = False
 # Weak hours (UTC). Default drops 7–8 so London open (10:00–12:00 UTC+3) can
 # fire after Asia 00–06 — those hours were silencing the morning session.
 GOLD_V4_BAD_HOURS = {
@@ -259,6 +279,18 @@ GOLD_SKIP_LATE = os.getenv(
 if GOLD_RESTORE_V3:
     GOLD_MAX_STREAK = 4
     GOLD_SKIP_LATE = True
+if GOLD_GRADE_V6:
+    GOLD_FIXED_PIPS = True
+    GOLD_SL_PIPS = 50.0
+    GOLD_TP1_PIPS = 50.0
+    GOLD_TP2_PIPS = 100.0
+    GOLD_TP3_PIPS = 150.0
+    GOLD_MIN_STREAK = 3
+    GOLD_SAFE_MIN_STREAK = 3
+    GOLD_MAX_STREAK = 4
+    GOLD_SKIP_ASIA_ALL = True
+    GOLD_SKIP_LATE = True
+    GOLD_SEND_RISKY = False
 # Keep GUARANTEED label for top tier. Set 1 to flatten all to SAFE.
 GOLD_GUARANTEED_AS_SAFE = os.getenv("GOLD_GUARANTEED_AS_SAFE", "0").strip() not in (
     "0", "false", "False", "no",
@@ -483,13 +515,33 @@ def pips_to_points(pips, symbol=None):
 
 
 def gold_fixed_level_points():
-    """v4 1:1:2:3 book — SL 50 / TP1 50 / TP2 100 / TP3 150 pips."""
+    """Fixed gold book. 50/50/100/150 pips = $5 SL / $5 TP1 / $10 TP2 / $15 TP3 @ 0.01."""
     return (
         pips_to_points(GOLD_SL_PIPS),
         pips_to_points(GOLD_TP1_PIPS),
         pips_to_points(GOLD_TP2_PIPS),
         pips_to_points(GOLD_TP3_PIPS),
     )
+
+
+def gold_v6_grade(streak, agree, move, rr, min_rr):
+    """
+    Productivity grade from the full gold journal.
+    Send only streak 3–4 with agree ≥ 90%. Streak 4 = GUARANTEED, streak 3 = SAFE.
+    """
+    if move <= 0 or rr < min_rr:
+        return None, "gold needs move + RR"
+    st = int(streak or 0)
+    ag = float(agree or 0)
+    if st < GOLD_MIN_STREAK:
+        return None, f"gold needs streak {GOLD_MIN_STREAK}+ (have {st})"
+    if GOLD_MAX_STREAK > 0 and st > GOLD_MAX_STREAK:
+        return None, f"gold streak {st} exhausted (max {GOLD_MAX_STREAK})"
+    if ag < GOLD_V6_MIN_AGREE:
+        return None, f"gold v6 needs agree {GOLD_V6_MIN_AGREE:.0%}+ (have {ag:.0%})"
+    if st >= 4:
+        return "GUARANTEED", None
+    return "SAFE", None
 
 
 def _today_grade_pips(grade):
@@ -1881,6 +1933,87 @@ def align_gold_candles_to_spot(df):
     return out
 
 
+def fetch_biquote_gold_candles(tf_min, n=200):
+    """
+    Live XAUUSD OHLC for Railway/Yahoo-fallback mode.
+    Yahoo GC=F can halt on holidays while spot gold is still open.
+    Bars arrive newest-first; return chronological UTC candles.
+    """
+    interval = "1m" if int(tf_min) <= 1 else "5m"
+    limit = max(int(n), MIN_LOOKBACK)
+    url = f"https://biquote.io/api/XAUUSD/ohlc?interval={interval}&limit={limit}"
+    last_err = None
+    bars = []
+    for attempt in range(3):
+        try:
+            response = requests.get(url, timeout=20)
+            response.raise_for_status()
+            bars = (response.json() or {}).get("bars") or []
+            if bars:
+                break
+            last_err = "biquote XAUUSD returned no bars"
+        except Exception as exc:
+            last_err = exc
+        time.sleep(0.6 * (attempt + 1))
+    if not bars:
+        raise RuntimeError(f"biquote XAUUSD failed: {last_err}")
+    rows = []
+    for bar in bars:
+        rows.append(
+            {
+                "time": pd.Timestamp(bar["openTime"]),
+                "open": float(bar["open"]),
+                "high": float(bar["high"]),
+                "low": float(bar["low"]),
+                "close": float(bar["close"]),
+                "volume": float(bar.get("tickVolume") or bar.get("volume") or 0.0),
+            }
+        )
+    df = pd.DataFrame(rows)
+    df["time"] = pd.to_datetime(df["time"], utc=True)
+    df = df.dropna().sort_values("time").drop_duplicates("time").reset_index(drop=True)
+    if df.empty:
+        raise RuntimeError("biquote XAUUSD bars were empty after normalize")
+    return df
+
+
+def splice_gold_live_with_yahoo(live_df, tf_min, n):
+    """
+    Biquote M5 history is ~1 day, short of Kronos LOOKBACK 400.
+    Keep live XAUUSD bars and prepend older Yahoo GC=F, shifted onto the
+    overlapping live close so Kronos still sees a full window.
+    """
+    if live_df is None or live_df.empty:
+        return live_df
+    live = live_df.copy()
+    live["time"] = pd.to_datetime(live["time"], utc=True)
+    try:
+        ydf = _yahoo_download(
+            yahoo_ticker("XAUUSD"), tf_min, min_rows=max(int(n), LOOKBACK + 5)
+        )
+    except Exception as exc:
+        log.warning("Gold Yahoo history splice failed (%s) — using live XAUUSD only", exc)
+        return live.tail(n).reset_index(drop=True)
+    ydf = ydf.copy()
+    ydf["time"] = pd.to_datetime(ydf["time"], utc=True)
+    overlap = ydf.merge(live[["time", "close"]], on="time", suffixes=("", "_live"))
+    if not overlap.empty:
+        # Align at the join bar so Kronos does not see a futures/spot gap.
+        at_join = overlap[overlap["time"] == live["time"].iloc[0]]
+        row = at_join.iloc[-1] if not at_join.empty else overlap.iloc[0]
+        basis = float(row["close_live"]) - float(row["close"])
+        if abs(basis) >= 0.05:
+            for col in ("open", "high", "low", "close"):
+                ydf[col] = ydf[col].astype(float) + basis
+            log.info("Gold history splice basis %+.2f at join", basis)
+    else:
+        ydf = align_gold_candles_to_spot(ydf)
+    older = ydf[ydf["time"] < live["time"].iloc[0]]
+    out = pd.concat([older, live], ignore_index=True)
+    out = out.dropna().sort_values("time").drop_duplicates("time", keep="last")
+    return out.tail(n).reset_index(drop=True)
+
+
 def get_candles(tf_min, n=200, symbol=None):
     """Candles with time (UTC), open, high, low, close, volume."""
     sym = symbol or SYMBOL
@@ -1897,10 +2030,29 @@ def get_candles(tf_min, n=200, symbol=None):
         df["volume"] = df["tick_volume"] if "tick_volume" in df.columns else 0.0
         df = df[["time", "open", "high", "low", "close", "volume"]].dropna().tail(n).reset_index(drop=True)
     else:
-        ticker = yahoo_ticker(sym)
-        df = _yahoo_download(ticker, tf_min, min_rows=max(n, LOOKBACK + 5)).tail(n).reset_index(drop=True)
+        df = None
+        yahoo_err = None
         if is_gold(sym):
-            df = align_gold_candles_to_spot(df)
+            try:
+                df = fetch_biquote_gold_candles(tf_min, n=max(n, MIN_LOOKBACK))
+                age = _candle_age_seconds(df)
+                if age > 20 * 60:
+                    raise RuntimeError(f"biquote XAUUSD stale — last candle {int(age // 60)} min ago")
+                if int(n) >= MIN_LOOKBACK:
+                    df = splice_gold_live_with_yahoo(df, tf_min, n)
+                else:
+                    df = df.tail(n).reset_index(drop=True)
+            except Exception as exc:
+                yahoo_err = exc
+                log.warning("Gold biquote candles failed (%s) — falling back to Yahoo GC=F", exc)
+                df = None
+        if df is None:
+            ticker = yahoo_ticker(sym)
+            df = _yahoo_download(ticker, tf_min, min_rows=max(n, LOOKBACK + 5)).tail(n).reset_index(drop=True)
+            if is_gold(sym):
+                df = align_gold_candles_to_spot(df)
+                if yahoo_err is not None:
+                    log.warning("Gold using Yahoo GC=F after biquote miss (%s)", yahoo_err)
     _candle_cache[cache_key] = df
     return df
 
@@ -1984,8 +2136,22 @@ def market_status_for(symbol):
         return "open", f"{symbol} open on Yahoo (last candle {int(age)}s ago)"
 
     if age > 20 * 60:
+        # Spot gold can stay open after COMEX/Yahoo GC=F halts (Christmas Eve).
+        if is_gold(symbol):
+            try:
+                spot = fetch_gold_spot()
+                return "open", (
+                    f"{symbol} open on spot {spot:.2f} — candle feed stale "
+                    f"{int(age // 60)} min"
+                )
+            except Exception as spot_exc:
+                return "closed", (
+                    f"{symbol} closed — last candle {int(age // 60)} min ago "
+                    f"and spot feed failed ({spot_exc})"
+                )
         return "closed", f"{symbol} closed — last Yahoo candle {int(age // 60)} min ago"
-    return "open", f"{symbol} looks open on Yahoo (last candle {int(age)}s ago)"
+    feed = "XAUUSD" if is_gold(symbol) else "Yahoo"
+    return "open", f"{symbol} looks open on {feed} (last candle {int(age)}s ago)"
 
 
 def market_status():
@@ -2595,6 +2761,50 @@ def analyze(last_close, pred, last_candle):
         if grade:
             reason += f" | {grade} ENTRY · v4"
         elif skip_reason:
+            reason += f" | SKIP: {skip_reason}"
+    elif is_gold() and GOLD_GRADE_V6:
+        gold_scored = True
+        if GOLD_CORE_MIN <= agree <= GOLD_CORE_MAX:
+            gold_band = "core"
+        elif GOLD_SOFT_MIN <= agree < GOLD_CORE_MIN:
+            gold_band = "soft"
+        else:
+            gold_band = "outer"
+        end_pips = points_to_pips(abs(end_pts))
+        sl_pips = points_to_pips(sl_pts)
+        hour_utc = int(pd.Timestamp.now(tz="UTC").hour)
+        gold_score, parts = gold_setup_score(
+            agree,
+            streak,
+            end_pips,
+            rr=rr,
+            sl_pips=sl_pips,
+            hour_utc=hour_utc,
+            is_reverse=False,
+        )
+        score = gold_score
+        reason += f" | score {score:+d} ({', '.join(parts)})"
+        grade, skip_reason = gold_v6_grade(streak, agree, move, rr, min_rr)
+        if grade:
+            reason += (
+                f" | {grade} ENTRY · v6 st{streak} agree {agree:.0%} "
+                f"book −$5/+$5/+$10/+$15"
+            )
+        elif skip_reason:
+            reason += f" | SKIP: {skip_reason}"
+        if grade and GOLD_SKIP_ASIA_ALL and 0 <= int(hour_utc) <= 6:
+            grade = None
+            skip_reason = (
+                f"Asia session skipped (hour {hour_utc:02d} UTC) — "
+                f"protect 300 day for London"
+            )
+            reason += f" | SKIP: {skip_reason}"
+        elif grade and GOLD_SKIP_LATE and int(hour_utc) >= 22:
+            grade = None
+            skip_reason = (
+                f"late session skipped (hour {hour_utc:02d} UTC) — "
+                f"protect 300 day from NY close chop"
+            )
             reason += f" | SKIP: {skip_reason}"
     elif is_gold() and GOLD_SCORE_GRADING:
         gold_scored = True
@@ -3401,7 +3611,18 @@ def stats_text(state=None, all_time=False):
         "",
     ]
 
-    if is_gold() and GOLD_SCORE_GRADING:
+    if is_gold() and GOLD_GRADE_V6:
+        lines += [
+            "🏆 SIGNAL GRADING (v6)",
+            _STATS_RULE,
+            "🏆 GUARANTEED — Streak 4 · agree ≥ 90%",
+            "🟢 SAFE — Streak 3 · agree ≥ 90%",
+            "💵 Book — SL $5 · TP1 $5 · TP2 $10 · TP3 $15",
+            f"🔒 Streak {GOLD_MIN_STREAK}–{GOLD_MAX_STREAK} only",
+            "⏭ SKIP — Streak 0–2 / 5+ or agree under 90%",
+            "",
+        ]
+    elif is_gold() and GOLD_SCORE_GRADING:
         risky_note = "ON" if GOLD_SEND_RISKY else "Withheld"
         if GOLD_GUARANTEED_AS_SAFE:
             grade_lines = [
@@ -5006,6 +5227,13 @@ def scan(state, allow_entry, allow_reverse=False):
     Sends when allow_entry, or reverses an open trade on a stronger opposite.
     """
     df = get_candles(SIGNAL_TF_MIN, LOOKBACK + 5)
+    age = _candle_age_seconds(df)
+    if is_gold() and age > 20 * 60:
+        skip = f"gold candles stale {int(age // 60)} min — waiting for live XAUUSD bars"
+        log.warning("scan paused: %s", skip)
+        state["last_skip"] = skip
+        save_state(state)
+        return
     closed_time = str(pd.Timestamp(df["time"].iloc[-2]))
     if closed_time == state.get("last_candle"):
         maybe_heartbeat(
@@ -5155,6 +5383,14 @@ def main():
                 f"Book: SL {GOLD_SL_PIPS:.0f} / TP {GOLD_TP1_PIPS:.0f}-"
                 f"{GOLD_TP2_PIPS:.0f}-{GOLD_TP3_PIPS:.0f} · "
                 f"loss stop {DAILY_PIP_LOSS_STOP:.0f}\n"
+            )
+        elif GOLD_GRADE_V6:
+            asia = " · Asia ALL off" if GOLD_SKIP_ASIA_ALL else ""
+            late = " · late 22–23 off" if GOLD_SKIP_LATE else ""
+            grade_line = (
+                f"Gold v6: SAFE=st3 · GUAR=st4 · agree≥{GOLD_V6_MIN_AGREE:.0%}"
+                f"{asia}{late}\n"
+                f"Book: SL $5 / TP $5-$10-$15 · loss stop {DAILY_PIP_LOSS_STOP:.0f}\n"
             )
         else:
             asia = (
